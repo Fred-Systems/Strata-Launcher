@@ -58,6 +58,36 @@ object AgentActivityLog {
     private var openStepIndex: Int? = null
     private var openStepStartedAt: Long = 0L
 
+    // A plain chat turn, recorded the same way (the header shows the
+    // message, redacted; the steps name the provider/model and the reply
+    // size — factual only, still no extra calls).
+    @Synchronized
+    fun beginChat(context: Context, prompt: String) {
+        attach(context)
+        begin(redactFreeText(prompt).ifBlank { "(chat message)" })
+        record(
+            AgentEngine.StepUpdate(
+                status = "Thinking via ${AiEngine.modelLabel(context)}",
+                action = "chat"
+            )
+        )
+    }
+
+    @Synchronized
+    fun finishChat(answer: String) {
+        val failed = answer.startsWith("I could not answer")
+        record(
+            AgentEngine.StepUpdate(
+                status = if (failed) "The reply failed to arrive." else "Reply ready (${answer.length} characters).",
+                done = true,
+                summary = answer,
+                action = "chat_done",
+                failed = failed
+            )
+        )
+        finish(if (failed) "No reply arrived." else "Reply sent.")
+    }
+
     @Synchronized
     fun begin(instruction: String) {
         running = true

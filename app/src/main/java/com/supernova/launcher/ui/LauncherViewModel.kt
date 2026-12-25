@@ -2053,13 +2053,18 @@ class LauncherViewModel(
                 .flatMap { it.members }
                 .toSet()
             val byCategory = linkedMapOf<com.supernova.launcher.data.SmartCategory, MutableSet<String>>()
+            val uncategorized = mutableSetOf<String>()
             apps.forEach { app ->
                 val key = hiddenKey(app)
                 if (key in claimed) return@forEach
                 val category = com.supernova.launcher.data.AppCategories.categoryOf(
                     app.packageName, catalog.appCategory(app.packageName)
-                ) ?: return@forEach
-                byCategory.getOrPut(category) { mutableSetOf() }.add(key)
+                )
+                if (category == null) {
+                    uncategorized.add(key)
+                } else {
+                    byCategory.getOrPut(category) { mutableSetOf() }.add(key)
+                }
             }
             // Categories are drawer tabs (icon + name on top, like the
             // settings rows), and their apps stay in the main list too:
@@ -2067,16 +2072,37 @@ class LauncherViewModel(
             // between categories at any time. Fresh installs keep every
             // category the phone has apps for (freshInstall no longer
             // dismisses the big ones).
-            byCategory.filterValues { it.size >= SMART_FOLDER_MIN_APPS }.map { (category, members) ->
-                DrawerGroup(
-                    name = smartFolderName(category),
-                    members = members,
+            val dismissed = state.value.prefs.smartFoldersDismissed
+            val groups = mutableListOf<DrawerGroup>()
+            groups.addAll(
+                byCategory.filterValues { it.size >= SMART_FOLDER_MIN_APPS }.map { (category, members) ->
+                    DrawerGroup(
+                        name = smartFolderName(category),
+                        members = members,
+                        type = DrawerGroupType.TAB,
+                        smart = true,
+                        keepInMain = true,
+                        id = category.key
+                    )
+                }
+            )
+            // The "Other" category: apps that don't match any other category.
+            // Added unless the user deleted it, and only when at least one
+            // other category is visible (otherwise it would be the only tab,
+            // which is just the All tab by another name).
+            if (com.supernova.launcher.data.SmartCategory.OTHER.key !in dismissed &&
+                groups.isNotEmpty() && uncategorized.isNotEmpty()
+            ) {
+                groups += DrawerGroup(
+                    name = smartFolderName(com.supernova.launcher.data.SmartCategory.OTHER),
+                    members = uncategorized,
                     type = DrawerGroupType.TAB,
                     smart = true,
                     keepInMain = true,
-                    id = category.key
+                    id = com.supernova.launcher.data.SmartCategory.OTHER.key
                 )
             }
+            groups
         }
         preferences.replaceSmartGroups(generated)
     }

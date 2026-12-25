@@ -182,8 +182,9 @@ class AgentAvatarView(context: Context, attrs: AttributeSet? = null) : FrameLayo
     }
 
     companion object {
-        // Dimmed built-in face shown while a DiceBear render loads.
-        private const val PLACEHOLDER_ALPHA = 0.35f
+        // The built-in face shown while a DiceBear render loads — visible
+        // enough to read as "a face is here, just loading", not a blank.
+        private const val PLACEHOLDER_ALPHA = 0.75f
 
         private const val DEFAULT_SIZE_DP = 56
     }

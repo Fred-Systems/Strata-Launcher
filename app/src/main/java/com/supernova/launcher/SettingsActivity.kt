@@ -2935,6 +2935,7 @@ class SettingsActivity : AppCompatActivity() {
             R.string.gestures to (R.drawable.ic_settings_gestures to R.string.section_gestures_subtitle),
             R.string.settings_section_backup to (R.drawable.ic_settings_backup to R.string.section_backup_subtitle),
             R.string.about to (R.drawable.ic_settings_about to R.string.section_about_subtitle),
+            R.string.settings_section_presets to (R.drawable.ic_feat_preset to R.string.section_presets_subtitle),
             R.string.labs to (R.drawable.ic_settings_labs to R.string.section_labs_subtitle),
             R.string.permissions to (R.drawable.ic_settings_permissions to R.string.section_permissions_subtitle),
             R.string.nova_section to (R.drawable.ic_settings_features to R.string.section_features_subtitle)

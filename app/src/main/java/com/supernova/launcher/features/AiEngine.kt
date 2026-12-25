@@ -190,10 +190,12 @@ object AiEngine {
         val shownText = if (attachment != null) "$text\n[Attached: ${attachment.name}]" else text
         val updated = chat.copy(messages = chat.messages + FeatureStore.ChatMsg("user", shownText))
         FeatureStore.putChat(app, updated)
+        AgentActivityLog.beginChat(app, text)
         _busy.value = true
         appScope.launch {
             val result = reply(app, updated.messages.dropLast(1), text, useMemory, saveMemory, attachment)
             val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
+            AgentActivityLog.finishChat(answer)
             val fresh = FeatureStore.chats(app).firstOrNull { it.id == chatId } ?: updated
             FeatureStore.putChat(app, fresh.copy(messages = fresh.messages + FeatureStore.ChatMsg("assistant", answer)))
             _busy.value = false

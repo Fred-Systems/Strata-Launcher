@@ -230,19 +230,21 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         // between (a widget's RemoteViews have a small binder budget).
         private const val ICON_CELL_FRACTION = 0.62f
         private const val MIN_ICON_PX = 24
-        private const val MAX_ICON_PX = 128
+        private const val MAX_ICON_PX = 96
         // Past these counts the per-icon bitmap shrinks, so a crowded area
         // still fits one binder parcel (icons scale to their cells anyway).
-        private const val MANY_APPS_LOW_SMALL = 9
-        private const val MANY_APPS_LOW = 16
-        private const val MANY_APPS_HIGH = 28
-        private const val MANY_APPS_XL = 44
-        private const val DENSE1_ICON_PX = 100
-        private const val DENSE2_ICON_PX = 72
-        private const val DENSE3_ICON_PX = 52
-        private const val DENSE4_ICON_PX = 40
+        // Each ARGB_8888 icon costs 4 bytes/px²; 96px ≈ 37KB, so 6 icons
+        // ≈ 220KB — well under the ~1MB binder limit with cell overhead.
+        private const val MANY_APPS_LOW_SMALL = 6
+        private const val MANY_APPS_LOW = 12
+        private const val MANY_APPS_HIGH = 24
+        private const val MANY_APPS_XL = 40
+        private const val DENSE1_ICON_PX = 72
+        private const val DENSE2_ICON_PX = 56
+        private const val DENSE3_ICON_PX = 44
+        private const val DENSE4_ICON_PX = 36
         // Last-ditch size when the full-size update would not bind.
-        private const val FALLBACK_ICON_PX = 36
+        private const val FALLBACK_ICON_PX = 32
         // The flattest area aspect the grid is worked out for, and its most
         // columns.
         private const val MIN_AREA_ASPECT = 0.05f

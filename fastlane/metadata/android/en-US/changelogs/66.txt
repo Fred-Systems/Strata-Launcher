@@ -37,3 +37,12 @@ Fixes
 - Strata widgets in regular mode: added them in regular mode now appear even if an own alias was admin-locked (they always did in Safe Mode). The start-up widget sweep also no longer deletes the other mode's widget bindings.
 - Safe Mode entry/exit is reconciled at launch, so a restart mid-swap can't leave adds landing in the wrong mode's layout.
 - Page deletion now decides emptiness from the stored layout, not the filtered one: a page holding only locked apps deletes (with Undo) instead of silently doing nothing, and empty pages past the stored page count delete too.
+
+Fixes (continued)
+- Widget backgrounds: the host plate now actually draws (the own-package check compared "pkg." against "pkg/class", so every plate was skipped — widgets looked clear and the colour picker did nothing).
+- Avatar placeholder is now clearly visible (0.75 alpha instead of 0.35) while a DiceBear render loads, so the chat never looks blank.
+- Apps area icon budget made more conservative (96px max, tiers at 6/12/24/40 apps) so a crowded area stays under the binder limit.
+- Presets section now has an icon in the Settings root menu.
+- New "Other" smart category: apps that don't match any other category, unless you delete it or no other category is visible.
+- Avatar taps now respond with 36 different shuffled lines instead of repeating one.
+- Thinking panel works for regular chat too (a Thinking chip in the header, timeline of chat replies).

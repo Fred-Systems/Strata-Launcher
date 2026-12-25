@@ -86,6 +86,7 @@ class AiActivity : AppCompatActivity() {
     private lateinit var liveStatus: TextView
     private lateinit var liveImage: ImageView
     private lateinit var thinkingButton: android.widget.TextView
+    private lateinit var headerThinkingChip: android.widget.TextView
     private lateinit var thinkingPanel: LinearLayout
     private lateinit var thinkingStatusChip: TextView
     private lateinit var thinkingTaskView: TextView
@@ -137,6 +138,9 @@ class AiActivity : AppCompatActivity() {
                 repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
                     AiEngine.busy.collect { busy ->
                         if (::avatar.isInitialized) avatar.working = busy
+                        if (::thinkingPanel.isInitialized && thinkingPanel.visibility == View.VISIBLE) {
+                            refreshThinkingPanel()
+                        }
                         if (::statusLabel.isInitialized) {
                             statusLabel.text = if (busy) "Thinking…" else "Ready"
                         }
@@ -241,7 +245,7 @@ class AiActivity : AppCompatActivity() {
         }
         thinkingStepsColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         thinkingEmpty = TextView(this).apply {
-            text = "Nothing to show yet. When the agent works on a task, its steps appear here."
+            text = "Nothing to show yet. When the agent works—or a chat reply is on its way—its steps appear here."
             textSize = 13f
             setTextColor(Color.argb(140, 255, 255, 255))
             setPadding(0, NovaUi.dp(this@AiActivity, 40), 0, 0)
@@ -343,7 +347,13 @@ class AiActivity : AppCompatActivity() {
             visibility = if (FeatureStore.avatarVisible(this@AiActivity)) View.VISIBLE else View.GONE
             setOnClickListener {
                 jump()
-                toast("${name}: at your service.")
+                // Each tap gets a different line — a shuffled bag, reshuffled
+                // when empty, so the same line never repeats back-to-back.
+                state = AvatarState.RESPONDING
+                postDelayed({
+                    if (state == AvatarState.RESPONDING) state = AvatarState.IDLE
+                }, RESPONDING_HOLD_MS)
+                toast(nextAvatarTapLine())
             }
             setOnLongClickListener {
                 showAvatarPicker()
@@ -387,6 +397,15 @@ class AiActivity : AppCompatActivity() {
         // screen stays calm but no feature goes away.
         actions.addView(NovaUi.chip(this, "Chats", R.drawable.ic_menu_drawer_groups) { safeAction("Chats") { showChats() } })
         actions.addView(NovaUi.chip(this, "Providers", R.drawable.ic_menu_settings) { safeAction("Providers") { showProviders() } })
+        // The Thinking panel, for agent tasks and plain chat alike: a live
+        // timeline of what the assistant is doing, from the events it
+        // already emits — no extra model calls.
+        headerThinkingChip = NovaUi.chip(this, "Thinking", R.drawable.ic_feat_ai) {
+            toggleThinkingPanel()
+        }.apply {
+            visibility = if (FeatureStore.agentThinkingEnabled(this@AiActivity)) View.VISIBLE else View.GONE
+        }
+        actions.addView(headerThinkingChip)
         actions.addView(NovaUi.chip(this, "More", R.drawable.ic_menu_settings) { showMoreMenu() })
         root.addView(scrollActions)
 
@@ -1660,10 +1679,12 @@ class AiActivity : AppCompatActivity() {
             tempChat = updated
             refreshMessages()
             lifecycleScope.launch(Dispatchers.IO) {
+                AgentActivityLog.beginChat(applicationContext, text)
                 val att = pendingAttachment.also { pendingAttachment = null; refreshAttachRow() }
                 val result = AiEngine.reply(this@AiActivity, updated.messages.dropLast(1), text,
                     useMemory = tempPersonalized, saveMemory = false, attachment = att)
                 val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
+                AgentActivityLog.finishChat(answer)
                 withContext(Dispatchers.Main) {
                     val cur = tempChat ?: return@withContext
                     tempChat = cur.copy(messages = cur.messages + FeatureStore.ChatMsg("assistant", answer))
@@ -1745,10 +1766,21 @@ class AiActivity : AppCompatActivity() {
         toast("Agent stopped.")
     }
 
+    private val avatarTapBag = mutableListOf<String>()
+
+    private fun nextAvatarTapLine(): String {
+        if (avatarTapBag.isEmpty()) avatarTapBag.addAll(AVATAR_TAP_LINES.shuffled())
+        val who = FeatureStore.aiName(this).ifBlank { "Strata" }
+        return avatarTapBag.removeAt(0).replace("{name}", who)
+    }
+
     private fun syncThinkingButton() {
+        val on = FeatureStore.agentThinkingEnabled(this)
         if (::thinkingButton.isInitialized) {
-            thinkingButton.visibility =
-                if (FeatureStore.agentThinkingEnabled(this)) View.VISIBLE else View.GONE
+            thinkingButton.visibility = if (on) View.VISIBLE else View.GONE
+        }
+        if (::headerThinkingChip.isInitialized) {
+            headerThinkingChip.visibility = if (on) View.VISIBLE else View.GONE
         }
     }
 
@@ -3303,6 +3335,46 @@ class AiActivity : AppCompatActivity() {
             "FACE9" to "Blonde", "FACE10" to "Silver", "FACE11" to "Redhead", "FACE12" to "Raven bun",
             "CAT" to "Cat", "OWL" to "Owl"
         )
+        // One response per avatar tap, shuffled so it never repeats twice.
+        private val AVATAR_TAP_LINES = listOf(
+            "{name}, at your service.",
+            "Still here. Ask away.",
+            "Yes? I'm listening.",
+            "Mm-hm. Go on.",
+            "Present and accounted for.",
+            "You've got my attention.",
+            "What are we solving now?",
+            "Right here.",
+            "Tap noted. No rush.",
+            "I'm yours for the next question.",
+            "Good taste in assistants.",
+            "Busy doing nothing. Your turn.",
+            "That tickles a little. Carry on.",
+            "Ask me something worth answering.",
+            "I'm ready when you are.",
+            "Poke received. What do you need?",
+            "Here, as always.",
+            "Less poking, more asking?",
+            "I'll take that as a hello.",
+            "Hello to you too.",
+            "At your service — {name}, officially.",
+            "You rang?",
+            "Standing by.",
+            "One tap, one thought: ask away.",
+            "Still the same {name} since yesterday.",
+            "If that was a test, I pass.",
+            "Attention: got it.",
+            "What can {name} do for you?",
+            "I'm not going anywhere.",
+            "Good. Now the question?",
+            "Records show: poked.",
+            "A tap a day keeps the silence away.",
+            "Here to help, hold the poking.",
+            "Say the word.",
+            "Ready. Set. Ask.",
+            "{name} reporting for duty."
+        )
+
         const val EXTRA_ASK = "nova_ask"
         // Opens a new side chat with this title (a feed post's Discuss).
         const val EXTRA_NEW_SIDE_CHAT = "nova_new_side_chat_title"

@@ -37,11 +37,17 @@ object WidgetPlates {
         providerClassName: String?,
         appWidgetId: Int
     ): Plate {
-        if (providerClassName == null || !providerClassName.startsWith(context.packageName + ".")) {
+        // providerClassName is a flattened ComponentName ("pkg/class"), so
+        // the package is the part before '/' — comparing against
+        // "pkg." never matched and every plate came back NONE (clear
+        // widgets, dead colour picker).
+        val providerPackage = providerClassName?.substringBefore('/')
+        val providerClass = providerClassName?.substringAfter('/', "")
+        if (providerPackage == null || providerPackage != context.packageName || providerClass == null) {
             return NONE
         }
-        val frosted = providerClassName.endsWith("AppsAreaWidgetProvider")
-        val blend = if (providerClassName.endsWith("ClockWidgetProvider")) {
+        val frosted = providerClass.endsWith("AppsAreaWidgetProvider")
+        val blend = if (providerClass.endsWith("ClockWidgetProvider")) {
             // The clock ships with a 70% blend unless the user set otherwise.
             FeatureStore.clockBlendAmount(context, appWidgetId)
         } else {
@@ -54,7 +60,7 @@ object WidgetPlates {
         val stroke = if (custom != null) 0x40FFFFFF else if (frosted) FROSTED_STROKE else DEFAULT_STROKE
         // The weather picture modes paint their own full-bleed picture;
         // a plate behind it is invisible weight, so skip it there.
-        if (providerClassName.endsWith("WeatherWidgetProvider") &&
+        if (providerClass.endsWith("WeatherWidgetProvider") &&
             FeatureStore.weatherWidgetMode(context, appWidgetId) != 0
         ) {
             return NONE

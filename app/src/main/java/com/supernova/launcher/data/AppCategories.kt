@@ -16,7 +16,9 @@ enum class SmartCategory(val key: String) {
     NEWS("News"),
     MAPS("Travel"),
     PRODUCTIVITY("Productivity"),
-    FINANCE("Finance")
+    FINANCE("Finance"),
+    // Apps that don't match any other category.
+    OTHER("Other")
 }
 
 // Resolves an app to a Smart Folder category: the curated package-prefix map
