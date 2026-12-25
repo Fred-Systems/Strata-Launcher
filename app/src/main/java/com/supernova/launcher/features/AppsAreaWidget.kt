@@ -41,11 +41,28 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     // half-applied): the widget keeps what it last showed, and the failure
     // goes to Diagnostics.
     private fun render(context: Context, manager: AppWidgetManager, id: Int) {
-        runCatching { draw(context, manager, id) }
-            .onFailure { com.supernova.launcher.Diagnostics.caught("apps area widget", it) }
+        // First pass at full icon quality; if the widget still will not fit
+        // one binder transaction, draw once more with small icons rather
+        // than leave the widget on its stale frame (or blank).
+        if (runCatching { draw(context, manager, id, smallIcons = false) }.isSuccess) return
+        runCatching { draw(context, manager, id, smallIcons = true) }
+            .onFailure { error ->
+                com.supernova.launcher.Diagnostics.caught("apps area widget", error)
+                runCatching { showOverflowNote(context, manager, id) }
+            }
     }
 
-    private fun draw(context: Context, manager: AppWidgetManager, id: Int) {
+    // Last resort: the widget says why it cannot draw instead of going
+    // blank or crashing the host.
+    private fun showOverflowNote(context: Context, manager: AppWidgetManager, id: Int) {
+        val views = RemoteViews(context.packageName, R.layout.widget_apps_area)
+        views.removeAllViews(R.id.widget_apps_area_rows)
+        views.setViewVisibility(R.id.widget_apps_area_empty, View.VISIBLE)
+        views.setTextViewText(R.id.widget_apps_area_empty, context.getString(R.string.widget_apps_area_too_many))
+        manager.updateAppWidget(id, views)
+    }
+
+    private fun draw(context: Context, manager: AppWidgetManager, id: Int, smallIcons: Boolean) {
         val views = RemoteViews(context.packageName, R.layout.widget_apps_area)
         views.removeAllViews(R.id.widget_apps_area_rows)
         val apps = displayedApps(context, id)
@@ -54,7 +71,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             if (apps.isEmpty()) View.VISIBLE else View.GONE
         )
         if (apps.isNotEmpty()) {
-            drawRows(context, manager, views, apps, id)
+            drawRows(context, views, apps, id, smallIcons)
         }
         runCatching {
             views.setOnClickPendingIntent(
@@ -75,12 +92,14 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     // icons at 62% of a cell.
     private fun drawRows(
         context: Context,
-        manager: AppWidgetManager,
         views: RemoteViews,
         apps: List<CarouselApp>,
-        id: Int
+        id: Int,
+        smallIcons: Boolean
     ) {
-        val options = runCatching { manager.getAppWidgetOptions(id) }.getOrNull()
+        val options = runCatching {
+            AppWidgetManager.getInstance(context).getAppWidgetOptions(id)
+        }.getOrNull()
         val wDp = (options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH)
             ?: options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH) ?: DEFAULT_AREA_DP)
             .coerceAtLeast(MIN_AREA_DP)
@@ -97,14 +116,12 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         // blank).
         val iconScale = runCatching { context.appGraph.preferences.latest?.iconScale }
             .getOrNull() ?: 1f
-        // More apps, smaller icons: the grid (up to 8 across) and the view's
-        // fitCenter scaling do the fitting, and the bitmap cap keeps one
-        // update under the binder limit however many apps are picked.
-        val iconCapPx = when {
-            apps.size > MANY_APPS_HIGH -> SMALL_ICON_PX
-            apps.size > MANY_APPS_LOW -> MEDIUM_ICON_PX
-            else -> MAX_ICON_PX
-        }
+        // More apps, smaller icons: a widget update travels in one binder
+        // transaction, so the per-icon size is a budget, not a guess. Each
+        // ARGB_8888 icon costs 4 bytes per pixel; these steps keep a full
+        // area comfortably under the limit (worst case ~48 apps x 44px
+        // bitmaps ≈ 370 KB of pixels, before the cells' overhead).
+        val iconCapPx = iconCapFor(apps.size, smallIcons)
         val iconPx = (cellDp * density * ICON_CELL_FRACTION * iconScale).toInt()
             .coerceIn(MIN_ICON_PX, iconCapPx)
         val chunks = apps.chunked(cols)
@@ -198,19 +215,34 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    private fun iconCapFor(count: Int, smallIcons: Boolean): Int = when {
+        smallIcons -> FALLBACK_ICON_PX
+        count > MANY_APPS_XL -> DENSE4_ICON_PX
+        count > MANY_APPS_HIGH -> DENSE3_ICON_PX
+        count > MANY_APPS_LOW -> DENSE2_ICON_PX
+        count > MANY_APPS_LOW_SMALL -> DENSE1_ICON_PX
+        else -> MAX_ICON_PX
+    }
+
     companion object {
 
         // An app icon's share of its cell, and the pixel bounds it is drawn
         // between (a widget's RemoteViews have a small binder budget).
         private const val ICON_CELL_FRACTION = 0.62f
         private const val MIN_ICON_PX = 24
-        private const val MAX_ICON_PX = 144
+        private const val MAX_ICON_PX = 128
         // Past these counts the per-icon bitmap shrinks, so a crowded area
         // still fits one binder parcel (icons scale to their cells anyway).
-        private const val MANY_APPS_LOW = 24
-        private const val MANY_APPS_HIGH = 36
-        private const val MEDIUM_ICON_PX = 96
-        private const val SMALL_ICON_PX = 72
+        private const val MANY_APPS_LOW_SMALL = 9
+        private const val MANY_APPS_LOW = 16
+        private const val MANY_APPS_HIGH = 28
+        private const val MANY_APPS_XL = 44
+        private const val DENSE1_ICON_PX = 100
+        private const val DENSE2_ICON_PX = 72
+        private const val DENSE3_ICON_PX = 52
+        private const val DENSE4_ICON_PX = 40
+        // Last-ditch size when the full-size update would not bind.
+        private const val FALLBACK_ICON_PX = 36
         // The flattest area aspect the grid is worked out for, and its most
         // columns.
         private const val MIN_AREA_ASPECT = 0.05f

@@ -25,6 +25,7 @@ import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -570,6 +571,114 @@ class LauncherActivity :
     }
 
     // The item as it sits on the home screen, on a transparent background.
+    // A Strata widget's background colour: the card behind its content,
+    // drawn by the host, separate from the corner shape. Applies to the
+    // standard card style; weather pictures keep their look.
+    @Suppress("MagicNumber")
+    private fun showWidgetColorDialog(item: LauncherItem) {
+        val widgetId = item.appWidgetId ?: return
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        column.addView(
+            com.supernova.launcher.features.NovaUi.body(
+                this, "The card behind the widget's content. Picture backgrounds keep their look.", 13f
+            )
+        )
+        addColorSwatches(column, widgetId)
+        column.addView(
+            com.supernova.launcher.features.NovaUi.smallButton(
+                this, getString(R.string.widget_background_default)
+            ) {
+                applyWidgetBg(widgetId, null)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+            }
+        )
+        val custom = com.supernova.launcher.features.NovaUi.input(
+            this, getString(R.string.widget_background_custom_hint)
+        )
+        column.addView(custom)
+        column.addView(
+            com.supernova.launcher.features.NovaUi.button(
+                this, getString(R.string.widget_background_custom)
+            ) {
+                val parsed = parseHexColor(custom.text.toString())
+                if (parsed != null) {
+                    applyWidgetBg(widgetId, parsed)
+                } else {
+                    Toast.makeText(
+                        this, getString(R.string.widget_background_custom_hint), Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+        com.supernova.launcher.features.NovaUi.dialog(
+            this, getString(R.string.widget_background_color), column
+        )
+    }
+
+    @Suppress("MagicNumber")
+    private fun parseHexColor(raw: String): Int? {
+        val hex = raw.trim().removePrefix("#")
+        return runCatching {
+            when (hex.length) {
+                6 -> (0xFF000000 or hex.toLong(16)).toInt()
+                8 -> hex.toLong(16).toInt()
+                else -> null
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("MagicNumber")
+    private fun applyWidgetBg(widgetId: Int, color: Int?) {
+        com.supernova.launcher.features.FeatureStore.setWidgetBgColor(this, widgetId, color)
+        widgets.refreshWidgetCorners()
+        Toast.makeText(this, R.string.widget_color_set, Toast.LENGTH_SHORT).show()
+    }
+
+    @Suppress("MagicNumber")
+    private fun addColorSwatches(column: LinearLayout, widgetId: Int) {
+        val swatchesPerRow = 5
+        val swatches = listOf(
+            0xFF1C1C1E.toInt(), 0xFF2C2C2E.toInt(), 0xFF3A3A3C.toInt(), 0xFF111827.toInt(),
+            0xFF0F3B57.toInt(), 0xFF083344.toInt(), 0xFF0F3D2E.toInt(), 0xFF1B4332.toInt(),
+            0xFF3B2F4A.toInt(), 0xFF4A1522.toInt(), 0xFF4A2C17.toInt(), 0xFF1E3A5F.toInt(),
+            0xFF101828.toInt(), 0xFF3F3F46.toInt(), 0xFFF5EFE6.toInt()
+        )
+        var row: LinearLayout? = null
+        swatches.forEachIndexed { index, color ->
+            if (index % swatchesPerRow == 0) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                column.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) })
+            }
+            row?.addView(colorSwatchView(color, widgetId, index % swatchesPerRow != 0))
+        }
+    }
+
+    @Suppress("MagicNumber")
+    private fun colorSwatchView(color: Int, widgetId: Int, addStartMargin: Boolean): View {
+        val swatch = View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(color)
+                setStroke(dp(2), 0x40FFFFFF)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                if (addStartMargin) marginStart = dp(10)
+            }
+            isClickable = true
+            setOnClickListener { applyWidgetBg(widgetId, color) }
+        }
+        return swatch
+    }
+
     private fun addExportPngRow(menu: SupernovaPopupMenu, view: View, name: String) {
         if (!viewModel.state.value.prefs.labsExportPng) return
         menu.addRow(getString(R.string.export_png), R.drawable.ic_menu_export) {
@@ -693,12 +802,17 @@ class LauncherActivity :
             }
             override fun removePage(page: Int) {
                 if (com.supernova.launcher.ui.DesktopLock.refused(this@LauncherActivity, viewModel)) return
-                if (viewModel.workspaceItems(page).isEmpty()) {
-                    viewModel.removePage(page)
-                } else {
-                    removePageWithUndo(page, onUndo = ::refreshPreviewsSoon)
+                // Occupancy is storage's call, not the filtered display's:
+                // a page of only locked apps looks empty but must go the
+                // undoable way (and must not silently refuse).
+                lifecycleScope.launch {
+                    if (viewModel.storedPageOccupied(page)) {
+                        removePageWithUndo(page, onUndo = ::refreshPreviewsSoon)
+                    } else {
+                        viewModel.removePage(page)
+                    }
+                    refreshPreviewsSoon()
                 }
-                refreshPreviewsSoon()
             }
             override fun movePage(from: Int, to: Int) {
                 if (com.supernova.launcher.ui.DesktopLock.refused(this@LauncherActivity, viewModel)) return
@@ -4823,6 +4937,22 @@ class LauncherActivity :
                         menu.addRow("Corners ($cornerLabel)", R.drawable.ic_menu_edit) {
                             widgets.showCornerDialog(item, anchor)
                         }
+                        // A background colour for Strata widgets' cards: pick
+                        // from swatches or type a hex. Third-party widgets
+                        // draw their own cards, so the row is ours only.
+                        if (item.widgetProvider?.startsWith(packageName) == true) {
+                            val bgNow = com.supernova.launcher.features.FeatureStore
+                                .widgetBgColor(this, cornerWidgetId)
+                            val bgLabel = if (bgNow == null) {
+                                "Default"
+                            } else {
+                                String.format(java.util.Locale.US, "#%06X", android.graphics.Color.WHITE and bgNow)
+                            }
+                            menu.addRow(getString(R.string.widget_background_color) + " ($bgLabel)",
+                                R.drawable.ic_menu_edit) {
+                                showWidgetColorDialog(item)
+                            }
+                        }
                     }
                     // Weather widget background: standard, the weather
                     // picture, or the live weather picture with effects.
@@ -7026,10 +7156,12 @@ class LauncherActivity :
                     val page = currentPage()
                     val count = workspaceAdapter.realPageCount
                     val follow = { followRemovedPages(count - 1, (page - 1).coerceAtLeast(0)) }
-                    if (viewModel.workspaceItems(page).isEmpty()) {
-                        viewModel.removePage(page, follow)
-                    } else {
-                        removePageWithUndo(page) { follow() }
+                    lifecycleScope.launch {
+                        if (viewModel.storedPageOccupied(page)) {
+                            removePageWithUndo(page) { follow() }
+                        } else {
+                            viewModel.removePage(page, follow)
+                        }
                     }
                 }
             }

@@ -116,7 +116,7 @@ object GeoWeather {
                     val code = codes?.optInt(i) ?: 0
                     val (condition, _) = describe(code, true)
                     out += HourPoint(label, tempC, condition)
-                    if (out.size >= 8) break
+                    if (out.size >= 12) break
                 }
                 out
             } finally { conn.disconnect() }

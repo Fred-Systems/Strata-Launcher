@@ -3,9 +3,9 @@
     android:id="@+id/widget_quick_tiles_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_nova_widget_card"
     android:orientation="vertical"
-    android:padding="8dp">
+    android:paddingHorizontal="20dp"
+    android:paddingVertical="18dp">
 
     <ListView
         android:id="@+id/quick_tiles_list"

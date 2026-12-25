@@ -886,6 +886,14 @@ class WidgetController(
             else viewModel.state.value.prefs.widgetCornerRadius
         if (hostView is com.supernova.launcher.widget.SupernovaWidgetHostView) {
             hostView.cornerRadiusPx = if (radiusDp > 0) activity.dp(radiusDp).toFloat() else 0f
+            // The plate the host draws behind the widget's own content, in
+            // the same radius: smooth rounded corners, anti-aliased, and no
+            // drawable plates inside the widget to clip against.
+            val provider = (hostView.appWidgetInfo?.provider)?.flattenToString()
+            val plate = com.supernova.launcher.features.WidgetPlates.forWidget(
+                activity, provider, widgetId ?: -1
+            )
+            hostView.setPlate(plate)
             hostView.invalidateOutline()
             return
         }

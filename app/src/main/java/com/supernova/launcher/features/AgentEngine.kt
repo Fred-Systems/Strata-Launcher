@@ -34,11 +34,16 @@ object AgentControl {
     }
 }
 
+@Suppress("TooManyFunctions")
 object AgentEngine {
 
     data class StepUpdate(
         val status: String, val screenshot: Bitmap? = null, val done: Boolean = false,
-        val summary: String = "", val confirmAction: String? = null
+        val summary: String = "", val confirmAction: String? = null,
+        // Machine-readable detail for the Thinking panel: what the agent did
+        // and on what, for logging only — never shown raw.
+        val action: String? = null, val arg: String? = null,
+        val failed: Boolean = false
     )
 
     private val COMMITTAL = setOf(
@@ -56,11 +61,33 @@ object AgentEngine {
         instruction: String,
         onStep: (StepUpdate) -> Unit
     ): Result<String> {
+        AgentActivityLog.attach(context)
+        AgentActivityLog.begin(instruction)
+        // The log never carries screenshots; the panel reads the rest.
+        val onStepLogged: (StepUpdate) -> Unit = { update ->
+            AgentActivityLog.record(update.copy(screenshot = null))
+            onStep(update)
+        }
+        val result = runTaskBody(context, instruction, onStepLogged)
+        AgentActivityLog.finish(
+            result.getOrElse { cause -> cause.message ?: "The agent stopped." }
+        )
+        return result
+    }
+
+    private suspend fun runTaskBody(
+        context: Context,
+        instruction: String,
+        onStep: (StepUpdate) -> Unit
+    ): Result<String> {
         val app = context.applicationContext
         AgentControl.reset()
         // Fast paths that need no screen reading at all.
         fastPath(app, instruction.trim())?.let { done ->
-            onStep(StepUpdate(done, screenshotIfAny(), done = true, summary = done))
+            onStep(
+                StepUpdate(done, screenshotIfAny(), done = true, summary = done,
+                    action = "fastpath", arg = instruction)
+            )
             return Result.success(done)
         }
         val confirmActions = runCatching {
@@ -70,14 +97,14 @@ object AgentEngine {
             val msg = "I need the accessibility service to drive the screen. " +
                 "Turn on Strata in Settings > Accessibility, then ask again. " +
                 "I can still open apps, call, message and search the web without it."
-            onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg))
+            onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg, action = "blocked", failed = true))
             return Result.failure(IllegalStateException(msg))
         }
         val provider = AiProvider.of(FeatureStore.providerId(app))
         val key = FeatureStore.apiKey(app, provider.name)
         if (provider.needsKey && key.isBlank()) {
             val msg = "Add a ${provider.label} API key in Providers first (or use Pollinations, free with no key)."
-            onStep(StepUpdate(msg, null, done = true, summary = msg))
+            onStep(StepUpdate(msg, null, done = true, summary = msg, action = "blocked", failed = true))
             return Result.failure(IllegalStateException(msg))
         }
 
@@ -85,19 +112,22 @@ object AgentEngine {
         var lastSay = "Starting."
         var doneChecks = 0
         var verifyingDone = false
-        onStep(StepUpdate("Looking at the screen...", screenshotIfAny()))
+        onStep(StepUpdate("Looking at the screen...", screenshotIfAny(), action = "info"))
         try {
             for (step in 1..MAX_STEPS) {
                 currentCoroutineContext().ensureActive()
                 if (AgentControl.stopRequested) {
                     val msg = "Stopped. $lastSay"
-                    onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg))
+                    onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg, action = "stop"))
                     return Result.success(msg)
                 }
                 AgentControl.nextInstruction?.let { extra ->
                     AgentControl.nextInstruction = null
                     goal = extra
-                    onStep(StepUpdate("New instruction: $extra", screenshotIfAny()))
+                    onStep(
+                        StepUpdate("New instruction: $extra", screenshotIfAny(),
+                            action = "instruction", arg = extra)
+                    )
                 }
                 val plan = planNext(app, provider, key, goal, lastSay)
                 val action = plan.optString("action")
@@ -107,18 +137,21 @@ object AgentEngine {
                 if (confirmActions && isCommittal(action)) {
                     val gate = kotlinx.coroutines.CompletableDeferred<Boolean>()
                     AgentControl.pendingConfirm = gate
-                    onStep(StepUpdate("Step $step: $say", screenshotIfAny(), confirmAction = say))
+                    onStep(
+                        StepUpdate("Step $step: $say", screenshotIfAny(),
+                            confirmAction = say, action = action, arg = arg)
+                    )
                     val approved = kotlinx.coroutines.withTimeoutOrNull(60_000L) { gate.await() } ?: false
                     AgentControl.pendingConfirm = null
                     if (!approved) {
                         lastSay = "Skipped (not confirmed): $say"
-                        onStep(StepUpdate(lastSay, screenshotIfAny()))
+                        onStep(StepUpdate(lastSay, screenshotIfAny(), action = action, arg = arg))
                         delay(700)
                         continue
                     }
-                    onStep(StepUpdate("Step $step: $say", screenshotIfAny()))
+                    onStep(StepUpdate("Step $step: $say", screenshotIfAny(), action = action, arg = arg))
                 } else {
-                    onStep(StepUpdate("Step $step: $say", screenshotIfAny()))
+                    onStep(StepUpdate("Step $step: $say", screenshotIfAny(), action = action, arg = arg))
                 }
                 when (action) {
                     "launcher_create_category", "launcher_add_to_category",
@@ -137,12 +170,15 @@ object AgentEngine {
                         if (doneChecks == 0) {
                             doneChecks++
                             lastSay = "Checking the result on screen before finishing..."
-                            onStep(StepUpdate(lastSay, screenshotIfAny()))
+                            onStep(StepUpdate(lastSay, screenshotIfAny(), action = "verify"))
                             delay(900)
                             verifyingDone = true
                         } else {
                             val summary = plan.optString("summary").ifBlank { say }
-                            onStep(StepUpdate(summary, screenshotIfAny(), done = true, summary = summary))
+                            onStep(
+                                StepUpdate(summary, screenshotIfAny(), done = true,
+                                    summary = summary, action = "done")
+                            )
                             return Result.success(summary)
                         }
                     }
@@ -183,18 +219,18 @@ object AgentEngine {
                 if (verifyingDone) {
                     verifyingDone = false
                 } else {
-                    onStep(StepUpdate(say, screenshotIfAny()))
+                    onStep(StepUpdate(say, screenshotIfAny(), action = action, arg = arg))
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val msg = "The agent stopped: ${e.message ?: "something went wrong"}"
-            onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg))
+            onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg, action = "error", failed = true))
             return Result.failure(e)
         }
         val msg = "I ran out of steps. Last state: $lastSay. Tell me the next instruction and I will continue."
-        onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg))
+        onStep(StepUpdate(msg, screenshotIfAny(), done = true, summary = msg, action = "out_of_steps", failed = true))
         return Result.success(msg)
     }
 

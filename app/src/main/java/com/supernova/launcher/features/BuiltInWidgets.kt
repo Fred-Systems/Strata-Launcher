@@ -65,29 +65,6 @@ internal fun applyTextScale(
     }
 }
 
-internal fun applyBlend(views: RemoteViews, rootRes: Int, context: Context, widgetId: Int) {
-    // 0 keeps the card; 100 leaves no background at all; between them the
-    // card fades out in steps (the blend bar in Add widget).
-    val amount = if (FeatureStore.widgetBlendAmount(context, widgetId) > 0) {
-        FeatureStore.widgetBlendAmount(context, widgetId)
-    } else if (FeatureStore.widgetBlend(context, widgetId)) 100 else 0
-    val level = ((amount + 5) / 10).coerceIn(0, 10)
-    if (level == 0) return
-    // Direct references, so resource shrinking keeps the faded cards.
-    val res = when (level) {
-        1 -> R.drawable.bg_nova_widget_card_1
-        2 -> R.drawable.bg_nova_widget_card_2
-        3 -> R.drawable.bg_nova_widget_card_3
-        4 -> R.drawable.bg_nova_widget_card_4
-        5 -> R.drawable.bg_nova_widget_card_5
-        6 -> R.drawable.bg_nova_widget_card_6
-        7 -> R.drawable.bg_nova_widget_card_7
-        8 -> R.drawable.bg_nova_widget_card_8
-        9 -> R.drawable.bg_nova_widget_card_9
-        else -> android.R.color.transparent
-    }
-    views.setInt(rootRes, "setBackgroundResource", res)
-}
 
 private fun batteryState(context: Context): Pair<Int, String> {
     val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -145,7 +122,6 @@ class StatusBarWidgetProvider : AppWidgetProvider() {
                 context.getSystemService(TelephonyManager::class.java)?.networkOperatorName
             }.getOrNull().orEmpty()
             views.setTextViewText(R.id.widget_statusbar_carrier, carrier)
-            applyBlend(views, R.id.widget_statusbar_root, context, id)
             applyTextScale(
                 views, context, id,
                 mapOf(
@@ -231,7 +207,6 @@ class ZmanimWidgetProvider : AppWidgetProvider() {
                 PendingIntent.getBroadcast(context, 8103, template,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
             )
-            applyBlend(views, R.id.widget_zmanim_root, context, id)
             applyTextScale(
                 views, context, id,
                 mapOf(
@@ -314,6 +289,7 @@ class ZmanimWidgetService : android.widget.RemoteViewsService() {
 // Current weather with a condition icon and the coming hours, from the
 // user's location (Open-Meteo, free). Tap refreshes (or asks Location).
 class WeatherWidgetProvider : AppWidgetProvider() {
+
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
@@ -324,111 +300,117 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                 }
                 val hourly = GeoWeather.hourly(context).getOrNull().orEmpty()
                 ids.forEach { id ->
-                    val views = RemoteViews(context.packageName, R.layout.widget_weather)
-                    views.removeAllViews(R.id.widget_weather_hours)
+                    runCatching { render(context, manager, id, weather, hourly) }
+                        .onFailure { com.supernova.launcher.Diagnostics.caught("weather widget", it) }
+                }
+            } finally {
+                pending?.finish()
+            }
+        }
+    }
+
+    private fun fillContent(
+        context: Context,
+        views: RemoteViews,
+        id: Int,
+        weather: GeoWeather.Weather?,
+        hourly: List<GeoWeather.HourPoint>
+    ): Boolean {
+        if (weather == null) {
+            views.setTextViewText(
+                R.id.widget_weather_temp,
+                if (WeatherUnits.fahrenheit(context)) "--°F" else "--°C"
+            )
+            views.setTextViewText(R.id.widget_weather_body, "Allow Location for weather")
+            views.setTextViewText(R.id.widget_weather_extra, "")
+            views.setTextViewText(R.id.widget_weather_sun, "")
+            return false
+        }
+        views.setImageViewResource(R.id.widget_weather_icon, iconFor(weather.condition, weather.isDay))
+        views.setTextViewText(R.id.widget_weather_temp, WeatherUnits.temp(context, weather.tempC))
+        views.setTextViewText(R.id.widget_weather_body, weather.label)
+        runCatching {
+            val z = GeoWeather.zmanim(weather.latLon.lat, weather.latLon.lon)
+            views.setTextViewText(
+                R.id.widget_weather_sun,
+                "Sunrise ${WeatherUnits.clock(context, z.sunrise)}" +
+                    "  ·  Sunset ${WeatherUnits.clock(context, z.sunset)}"
+            )
+        }
+        views.setTextViewText(
+            R.id.widget_weather_extra,
+            buildString {
+                if (weather.humidity > 0) append("Humidity ").append(weather.humidity).append("%")
+                if (weather.feelsC != weather.tempC) {
+                    if (isNotEmpty()) append("  ·  ")
+                    append("Feels ").append(WeatherUnits.temp(context, weather.feelsC))
+                }
+                if (weather.windKmh > 0) {
+                    if (isNotEmpty()) append("  ·  ")
+                    val wind = if (WeatherUnits.fahrenheit(context)) {
+                        "${(weather.windKmh * MPH_PER_KMH).toInt()} mph"
+                    } else "${weather.windKmh.toInt()} km/h"
+                    append("Wind ").append(wind)
+                }
+            }
+        )
+        WeatherHoursCache.set(
+            hourly.take(HOURS_SHOWN).map {
+                WeatherHoursCache.Entry(
+                    time = WeatherUnits.hourLabel(context, it.label),
+                    iconRes = iconFor(it.condition, true),
+                    temp = WeatherUnits.shortTemp(context, it.tempC)
+                )
+            }
+        )
+        views.setRemoteAdapter(
+            R.id.widget_weather_hours,
+            Intent(context, WeatherHoursService::class.java)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                .setData(android.net.Uri.parse("weather-hours://$id/${System.currentTimeMillis()}"))
+        )
+        return true
+    }
+
+    private fun render(
+        context: Context,
+        manager: AppWidgetManager,
+        id: Int,
+        weather: GeoWeather.Weather?,
+        hourly: List<GeoWeather.HourPoint>
+    ) {
+        val views = RemoteViews(context.packageName, R.layout.widget_weather)
                     // Background mode (the widget's menu): 0 standard card,
                     // 1 the weather picture, 2 the live weather photo with
-                    // the current weather drawn over it.
+                    // the current weather drawn over it. The standard card is
+                    // drawn by the host, in the widget's corner radius and
+                    // optional custom color; picture modes fill the widget
+                    // edge-to-edge and the host clips them to the same radius.
                     val bgMode = FeatureStore.weatherWidgetMode(context, id)
-                    fun applyBackground() {
-                        when {
-                            weather == null || bgMode == 0 -> {
-                                views.setInt(
-                                    R.id.widget_weather_root, "setBackgroundResource",
-                                    R.drawable.bg_nova_widget_card
-                                )
-                                views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
-                            }
-                            bgMode == 2 -> {
-                                val live = liveBackdropBitmap(context, weather)
-                                if (live != null) {
-                                    // No card behind it: the live picture
-                                    // fills the whole widget, edge to edge.
-                                    views.setInt(
-                                        R.id.widget_weather_root, "setBackgroundResource",
-                                        R.drawable.bg_transparent
-                                    )
-                                    views.setImageViewBitmap(R.id.widget_weather_bg, live)
-                                    views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
-                                } else {
-                                    views.setInt(
-                                        R.id.widget_weather_root, "setBackgroundResource",
-                                        weatherBackground(weather.condition)
-                                    )
-                                    views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
-                                }
-                            }
-                            else -> {
-                                views.setInt(
-                                    R.id.widget_weather_root, "setBackgroundResource",
-                                    weatherBackground(weather.condition)
-                                )
-                                views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
-                            }
-                        }
-                    }
-                    if (weather == null) {
-                        if (bgMode == 1) {
-                            views.setInt(R.id.widget_weather_root, "setBackgroundResource", R.drawable.bg_wx_cloudy)
+                    val blend = FeatureStore.widgetBlendAmount(context, id)
+                        .let { if (it > 0) it else if (FeatureStore.widgetBlend(context, id)) FULL_BLEND else 0 }
+                    val pictureAlpha = 1f - (blend / FULL_BLEND.toFloat()).coerceIn(0f, 1f)
+                    if (bgMode == 2 && weather != null) {
+                        val live = liveBackdropBitmap(context, weather)
+                        if (live != null) {
+                            views.setImageViewBitmap(R.id.widget_weather_bg, live)
+                            views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
+                            views.setFloat(R.id.widget_weather_bg, "setAlpha", pictureAlpha)
                         } else {
-                            views.setInt(R.id.widget_weather_root, "setBackgroundResource", R.drawable.bg_nova_widget_card)
+                            views.setImageViewResource(R.id.widget_weather_bg, weatherBackground(weather.condition))
+                            views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
+                            views.setFloat(R.id.widget_weather_bg, "setAlpha", pictureAlpha)
                         }
-                        views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
-                        views.setTextViewText(
-                            R.id.widget_weather_temp,
-                            if (WeatherUnits.fahrenheit(context)) "--°F" else "--°C"
-                        )
-                        views.setTextViewText(R.id.widget_weather_body, "Allow Location for weather")
-                        views.setTextViewText(R.id.widget_weather_extra, "")
-                        views.setTextViewText(R.id.widget_weather_sun, "")
+                    } else if (bgMode == 1 && weather != null) {
+                        views.setImageViewResource(R.id.widget_weather_bg, weatherBackground(weather.condition))
+                        views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
+                        views.setFloat(R.id.widget_weather_bg, "setAlpha", pictureAlpha)
                     } else {
-                        applyBackground()
-                        views.setImageViewResource(R.id.widget_weather_icon, iconFor(weather.condition, weather.isDay))
-                        views.setTextViewText(
-                            R.id.widget_weather_temp,
-                            WeatherUnits.temp(context, weather.tempC)
-                        )
-                        views.setTextViewText(R.id.widget_weather_body, weather.label)
-                        runCatching {
-                            val z = GeoWeather.zmanim(weather.latLon.lat, weather.latLon.lon)
-                            views.setTextViewText(
-                                R.id.widget_weather_sun,
-                                "Sunrise ${WeatherUnits.clock(context, z.sunrise)}" +
-                                    "  ·  Sunset ${WeatherUnits.clock(context, z.sunset)}"
-                            )
-                        }
-                        views.setTextViewText(
-                            R.id.widget_weather_extra,
-                            buildString {
-                                if (weather.humidity > 0) append("Humidity ").append(weather.humidity).append("%")
-                                if (weather.feelsC != weather.tempC) {
-                                    if (isNotEmpty()) append("  ·  ")
-                                    append("Feels ").append(WeatherUnits.temp(context, weather.feelsC))
-                                }
-                                if (weather.windKmh > 0) {
-                                    if (isNotEmpty()) append("  ·  ")
-                                    val wind = if (WeatherUnits.fahrenheit(context)) {
-                                        "${(weather.windKmh * 0.621371).toInt()} mph"
-                                    } else "${weather.windKmh.toInt()} km/h"
-                                    append("Wind ").append(wind)
-                                }
-                            }
-                        )
-                        hourly.take(6).forEach { hour ->
-                            val cell = RemoteViews(context.packageName, R.layout.widget_weather_hour)
-                            cell.setTextViewText(
-                                R.id.widget_hour_time,
-                                WeatherUnits.hourLabel(context, hour.label)
-                            )
-                            cell.setImageViewResource(R.id.widget_hour_icon, iconFor(hour.condition, true))
-                            cell.setTextViewText(
-                                R.id.widget_hour_temp,
-                                WeatherUnits.shortTemp(context, hour.tempC)
-                            )
-                            views.addView(R.id.widget_weather_hours, cell)
-                        }
+                        // Standard (and the no-weather fallback): the host
+                        // draws the card plate.
+                        views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
                     }
-                    applyBlend(views, R.id.widget_weather_root, context, id)
+        val flipperReady = fillContent(context, views, id, weather, hourly)
                     applyTextScale(
                         views, context, id,
                         mapOf(
@@ -443,11 +425,9 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                         R.id.widget_weather_root,
                         rootTapIntent(context, WeatherWidgetProvider::class.java)
                     )
-                    manager.updateAppWidget(id, views)
-                }
-            } finally {
-                pending?.finish()
-            }
+        manager.updateAppWidget(id, views)
+        if (flipperReady) {
+            runCatching { manager.notifyAppWidgetViewDataChanged(id, R.id.widget_weather_hours) }
         }
     }
 
@@ -590,6 +570,10 @@ class WeatherWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
+        const val HOURS_SHOWN = 12
+        const val MPH_PER_KMH = 0.621371
+        const val FULL_BLEND = 100
+
         fun refreshAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
             val intent = Intent(context, WeatherWidgetProvider::class.java)

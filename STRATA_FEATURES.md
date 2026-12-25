@@ -1,5 +1,11 @@
 # Strata Launcher
 
+> v0.4.30 adds: Presets (six designed looks with live previews), Agent Transparency
+> (a Thinking timeline of every agent step, stored on-device, redacted), hidden/locked/Safe
+> Mode apps now travel in the backup, a properly smooth per-widget plate with a
+> per-widget background color, a swipeable hourly strip in the weather widget,
+> and a working smart dock. Drawer slide-fade is now on by default.
+
 > v0.4.1 adds: per-app admin lock (Locked apps, kashris message), app limits
 > (focus schedules, daily/weekly, bedtime), an animated live weather wallpaper,
 > builtin widgets first in the picker with previews, a default clock/weather/

@@ -94,6 +94,24 @@
         <item quantity="one">Left out %1$d item Strata has no place for.</item>
         <item quantity="other">Left out %1$d items Strata has no place for.</item>
     </plurals>
+    <plurals name="backup_hidden_apps">
+        <item quantity="one">%1$d hidden app restored.</item>
+        <item quantity="other">%1$d hidden apps restored.</item>
+    </plurals>
+    <plurals name="backup_restricted_locked">
+        <item quantity="one">%1$d locked app restored.</item>
+        <item quantity="other">%1$d locked apps restored.</item>
+    </plurals>
+    <plurals name="backup_safe_apps">
+        <item quantity="one">%1$d Safe Mode app restored.</item>
+        <item quantity="other">%1$d Safe Mode apps restored.</item>
+    </plurals>
+    <string name="backup_safe_layout">The Safe Mode home screen came along, ready for when you set a Safe Mode code.</string>
+    <string name="backup_setup_restricted_title">Set up the code?</string>
+    <string name="backup_setup_restricted_message">This backup includes settings for hidden, locked and Safe Mode apps. They are restored, but the codes are not in the backup. Set them now so you can reach those areas and use what was restored.</string>
+    <string name="backup_setup_restricted_admin">Set restricted code</string>
+    <string name="backup_setup_restricted_safe">Set Safe Mode code</string>
+    <string name="backup_setup_restricted_later">Later</string>
     <string name="backup_export_failed">Export failed: %1$s</string>
     <string name="backup_import_failed">Import failed: %1$s</string>
     <!-- Each reason ends "Import failed: %1$s", so no capital and no full stop. -->
@@ -1137,6 +1155,8 @@
     <string name="nova_live_weather_effects_summary">Rain, snow and fog move over the weather wallpaper image</string>
     <string name="nova_agent_panel">Show the agent panel in AI chat</string>
     <string name="nova_agent_panel_summary">The agent\'s live screen and steps, inside the chat (scroll past it freely)</string>
+    <string name="nova_agent_thinking">Show Agent Thinking</string>
+    <string name="nova_agent_thinking_summary">Show the AI agent&#8217;s activity and execution steps while it works.</string>
     <string name="nova_weather_auto_state">Weather and time based — now: %1$s, %2$s</string>
     <string name="nova_restricted_hide">Hide the restricted area from Settings</string>
     <string name="nova_restricted_hide_summary">The restricted area and its settings leave this list. Type the restricted code in search — or in widget search — to open it; its Settings button is inside.</string>
@@ -1380,8 +1400,6 @@
     <string name="nova_usage_summary">Time per app and category, over any range</string>
     <string name="nova_updates_title">Check for updates</string>
     <string name="nova_updates_summary">Look for a newer Strata Launcher release</string>
-    <string name="nova_preset_title">Apply my exported preset</string>
-    <string name="nova_preset_summary">The saved 3 by 4 layout at 180% icons, dark theme</string>
     <string name="nova_corner_buttons">Top corner buttons</string>
     <string name="nova_corner_buttons_summary">Show the AI and Safe Mode buttons in the top corners</string>
     <string name="nova_ai_enabled">Show AI</string>
@@ -1391,7 +1409,7 @@
     <string name="nova_daily_wallpaper">Change wallpaper daily</string>
     <string name="nova_daily_wallpaper_summary">A fresh weather wallpaper every day</string>
     <string name="nova_habit_dock">Smart dock from habits</string>
-    <string name="nova_habit_dock_summary">The dock follows the apps you use at this hour</string>
+    <string name="nova_habit_dock_summary">The dock fills with the apps you use at this hour on this day. Your own dock is kept and comes back when you turn this off. Off by default.</string>
     <string name="nova_search_sms">Search messages</string>
     <string name="nova_search_sms_summary">Find SMS threads by sender name or words</string>
     <string name="nova_search_files">Search files</string>
@@ -1437,7 +1455,17 @@
     <string name="wallpaper_weather_static">Weather and time wallpaper</string>
     <string name="wallpaper_target_drawer">Drawer</string>
     <string name="wallpaper_targets_title">Where should it go?</string>
-    <string name="nova_onboarding_preset">Use my exported preset</string>
     <string name="nova_onboarding_dense">Big icons 3 by 4</string>
     <string name="nova_onboarding_categories">Organize apps into categories in the drawer</string>
+    <string name="widget_background_color">Background</string>
+    <string name="widget_background_default">Default</string>
+    <string name="widget_background_custom">Custom color…</string>
+    <string name="widget_background_custom_hint">Hex like #1C1C1E</string>
+    <string name="widget_apps_area_too_many">Too many apps to show. Remove some in the widget settings.</string>
+    <string name="widget_color_set">Background updated.</string>
+    <string name="settings_section_presets">Presets</string>
+    <string name="presets_browse">Browse presets</string>
+    <string name="presets_browse_summary">Ready-made looks for the home screen: grid, dock, icons, theme and more</string>
+    <string name="preset_apply_title">Apply %1$s?</string>
+    <string name="preset_apply_message">Your layout and settings will be replaced with this preset. Your current setup is saved as an automatic backup first, so you can always get it back.</string>
 </resources>

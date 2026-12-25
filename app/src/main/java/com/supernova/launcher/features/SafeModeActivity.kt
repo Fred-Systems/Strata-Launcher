@@ -115,16 +115,12 @@ class SafeModeActivity : AppCompatActivity() {
                         value != confirm.text.toString() -> toast("Codes do not match.")
                         else -> {
                             FeatureStore.setSafeCode(this, value)
-                            // The built-in Safe camera, gallery and files
-                            // start inside Safe Mode (untick them to remove).
+                            // The built-in Safe apps (camera, gallery, files,
+                            // notes, phone settings) start inside Safe Mode,
+                            // keyed with this profile's real serial.
                             FeatureStore.setSafeAllowedApps(
                                 this,
-                                setOf(
-                                    "0/$packageName/com.supernova.launcher.features.SafeCameraAlias",
-                                    "0/$packageName/com.supernova.launcher.features.SafeGalleryAlias",
-                                    "0/$packageName/com.supernova.launcher.features.SafeFilesAlias",
-                                    "0/$packageName/com.supernova.launcher.features.NotesAlias"
-                                )
+                                FeatureStore.safeBuiltinKeys(this)
                             )
                             mode = Mode.MANAGE
                             render()

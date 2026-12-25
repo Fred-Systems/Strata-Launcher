@@ -41,6 +41,7 @@ import com.supernova.launcher.data.LauncherPrefs
 import com.supernova.launcher.data.LockMethod
 import com.supernova.launcher.data.Pref
 import com.supernova.launcher.data.TabFolders
+import com.supernova.launcher.features.Presets
 import com.supernova.launcher.databinding.ActivitySettingsBinding
 import com.supernova.launcher.databinding.DialogCustomShapeBinding
 import com.supernova.launcher.databinding.DialogDesktopGridBinding
@@ -83,8 +84,10 @@ import com.supernova.launcher.ui.theme.Styles
 import com.supernova.launcher.ui.theme.SurfaceId
 import com.supernova.launcher.ui.theme.ThemeEngine
 import com.supernova.launcher.widget.SupernovaWidgetHost
+import android.widget.LinearLayout
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SettingsActivity : AppCompatActivity() {
 
@@ -695,7 +698,7 @@ class SettingsActivity : AppCompatActivity() {
             openUpdates = {
                 startActivity(Intent(this, com.supernova.launcher.features.UpdatesActivity::class.java))
             },
-            applyExportedPreset = ::confirmApplyExportedPreset,
+            openPresets = ::openPresets,
             onSmsSearchEnabled = {
                 if (checkSelfPermission(android.Manifest.permission.READ_SMS) !=
                     android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1030,30 +1033,95 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    // Strata: apply the bundled exported preset (the saved 3 by 4 layout at
-    // 180% icons, dark, squircle) through the normal backup restore, so it
-    // replaces the layout and settings exactly like a picked backup.
-    private fun confirmApplyExportedPreset() {
+    // The designed presets: a scroll of cards with a live preview of each
+    // look; applying one goes through the normal backup restore, so the
+    // current setup is always kept as the automatic backup first.
+    private fun openPresets() {
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        Presets.ALL.forEach { preset -> column.addView(presetCard(preset)) }
+        com.supernova.launcher.features.NovaUi.dialog(
+            this, getString(R.string.settings_section_presets), column
+        )
+    }
+
+    private fun presetCard(preset: com.supernova.launcher.features.Preset): View {
+        val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val shape = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(PRESET_CARD_RADIUS_DP).toFloat()
+                setColor(PRESET_CARD_FILL)
+                setStroke(dp(1), PRESET_CARD_STROKE)
+            }
+            background = shape
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { confirmApplyPreset(preset) }
+        }
+        val preview = com.supernova.launcher.ui.settings.PresetPreviewView(this).apply {
+            this.preset = preset
+        }
+        card.addView(preview, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(PRESET_PREVIEW_HEIGHT_DP)
+        ).apply { bottomMargin = dp(PRESET_CARD_GAP_DP) })
+        card.addView(TextView(this).apply {
+            text = preset.name
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = PRESET_NAME_TEXT_SP
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        card.addView(TextView(this).apply {
+            text = preset.tagline
+            setTextColor(getColor(R.color.textSecondary))
+            textSize = PRESET_TAGLINE_TEXT_SP
+        })
+        card.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) }
+        return card
+    }
+
+    private fun confirmApplyPreset(preset: com.supernova.launcher.features.Preset) {
         MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.nova_preset_title)
-            .setMessage("This replaces your current home screen layout and settings with the exported preset (3 by 4 grid, 180% icons, dark theme, no labels). Your current setup is kept as the automatic backup.")
-            .setPositiveButton(R.string.restore) { _, _ -> applyExportedPresetNow() }
+            .setTitle(getString(R.string.preset_apply_title, preset.name))
+            .setMessage(R.string.preset_apply_message)
+            .setPositiveButton(R.string.restore) { _, _ -> applyPresetNow(preset) }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
-    private fun applyExportedPresetNow() {
+    private fun applyPresetNow(preset: com.supernova.launcher.features.Preset) {
         lifecycleScope.launch {
-            val outcome = runCatching {
-                val raw = assets.open("supernova_preset.json").bufferedReader().use { it.readText() }
+            val prepared = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                runCatching {
+                    val items = com.supernova.launcher.onboarding.DefaultLayoutBuilder.buildItems(
+                        applicationContext, viewModel.appCatalog(),
+                        preset.gridCols, preset.gridRows, preset.dockCount
+                    )
+                    val prefs = preset.apply(viewModel.state.value.prefs)
+                    val payload = com.supernova.launcher.data.BackupPayload(
+                        exportedAtEpochMs = System.currentTimeMillis(),
+                        model = com.supernova.launcher.data.LauncherModel(
+                            items = items, pageCount = 1, defaultPage = 0
+                        ),
+                        prefs = prefs
+                    )
+                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                        .encodeToString(com.supernova.launcher.data.BackupPayload.serializer(), payload)
+                }
+            }
+            val outcome = prepared.mapCatching { raw ->
                 viewModel.importPicked(com.supernova.launcher.data.imports.PickedBackup.Own(raw))
             }
-            outcome.onSuccess { result ->
-                Toast.makeText(this@SettingsActivity, result.summary(resources), Toast.LENGTH_LONG).show()
-                render()
-            }.onFailure {
-                Toast.makeText(this@SettingsActivity, "The preset could not be applied.", Toast.LENGTH_LONG).show()
-            }
+            outcome
+                .onSuccess { result ->
+                    Toast.makeText(this@SettingsActivity, result.summary(resources), Toast.LENGTH_LONG).show()
+                    render()
+                }
+                .onFailure {
+                    Toast.makeText(this@SettingsActivity, "The preset could not be applied.", Toast.LENGTH_LONG).show()
+                }
         }
     }
 
@@ -2833,6 +2901,13 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val PRESET_CARD_RADIUS_DP = 14
+        private const val PRESET_CARD_FILL = 0x14FFFFFF
+        private const val PRESET_CARD_STROKE = 0x2EFFFFFF
+        private const val PRESET_CARD_GAP_DP = 8
+        private const val PRESET_NAME_TEXT_SP = 16f
+        private const val PRESET_TAGLINE_TEXT_SP = 12f
+        private const val PRESET_PREVIEW_HEIGHT_DP = 168
         private const val DISABLED_ALPHA = 0.38f
         // The drawer grid preview at Auto: portrait rows and columns, and the
         // landscape box's short and long side.

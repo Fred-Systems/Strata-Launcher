@@ -25,6 +25,8 @@ import android.widget.Toast
 // chat screen shows the same live view.
 object AgentOverlay {
 
+    private const val THINKING_BUTTON_TEXT_SP = 11f
+
     private var windowManager: WindowManager? = null
     private var root: LinearLayout? = null
     private var imageView: ImageView? = null
@@ -105,7 +107,23 @@ object AgentOverlay {
             runCatching { app.startActivity(intent) }
             onExpand()
         }
+        val thinkingAllowed = FeatureStore.agentThinkingEnabled(app)
+        val thinking = Button(app).apply {
+            text = "Thinking"
+            textSize = THINKING_BUTTON_TEXT_SP
+        }
+        thinking.setOnClickListener {
+            hide()
+            val intent = Intent(app, AiActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(AiActivity.EXTRA_OPEN_THINKING, true)
+            runCatching { app.startActivity(intent) }
+            onExpand()
+        }
         row.addView(stop, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (thinkingAllowed) {
+            row.addView(thinking, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
         row.addView(expand, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         panel.addView(status)
         panel.addView(image, LinearLayout.LayoutParams(dp(150), dp(260)))

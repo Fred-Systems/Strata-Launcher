@@ -865,7 +865,23 @@ data class BackupPayload(
     val version: Int = 1,
     val exportedAtEpochMs: Long,
     val model: LauncherModel,
-    val prefs: LauncherPrefs
+    val prefs: LauncherPrefs,
+    // What hiding and Safe Mode had set aside on the exporting device. Null
+    // when the backup predates these fields, so an import can tell "nothing
+    // was hidden" apart from "the backup did not say".
+    val restricted: RestrictedBackup = RestrictedBackup()
+)
+
+// Hidden/locked apps and the Safe Mode setup, so an import onto a fresh
+// install can put them back where they belong once a code exists. The codes
+// themselves are never exported. Null members mean "the backup did not say";
+// empty means "nothing set".
+@Serializable
+data class RestrictedBackup(
+    val lockedApps: Set<String>? = null,
+    val safeAllowedApps: Set<String>? = null,
+    val safeLayout: LauncherModel? = null,
+    val safeFeedEnabled: Boolean? = null
 )
 
 // Serializable for AppListCache, the drawer's list kept between runs.

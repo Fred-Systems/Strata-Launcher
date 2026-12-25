@@ -89,7 +89,6 @@ class NovaHomeWidgetProvider : AppWidgetProvider() {
                         R.id.widget_novahome_event,
                         nextEvent ?: "Next event: allow Calendar to show it"
                     )
-                    applyBlend(views, R.id.widget_novahome_root, context, id)
                     applyTextScale(
                         views, context, id,
                         mapOf(

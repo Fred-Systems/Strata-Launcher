@@ -123,6 +123,39 @@ class BackupTransfer(
         }
     }
 
+    // The backup carried hidden/locked/Safe Mode settings: the hidden ones
+    // just work, but the codes never travel, so offer to create them.
+    private fun offerCodeSetup(result: com.supernova.launcher.data.LauncherRepository.ImportResult) {
+        val needsAdmin = result.lockedRestored > 0 &&
+            !com.supernova.launcher.features.FeatureStore.adminHasCode(activity)
+        val needsSafe = (result.safeAppsRestored > 0 || result.safeLayoutRestored) &&
+            !com.supernova.launcher.features.FeatureStore.safeHasCode(activity)
+        if (!needsAdmin && !needsSafe) return
+        val dialog = MaterialAlertDialogBuilder(activity)
+            .setTitle(R.string.backup_setup_restricted_title)
+            .setMessage(R.string.backup_setup_restricted_message)
+        val buttons = mutableListOf<Pair<Int, () -> Unit>>()
+        if (needsAdmin) {
+            buttons += R.string.backup_setup_restricted_admin to {
+                com.supernova.launcher.features.Codes.change(activity, com.supernova.launcher.features.Codes.Kind.ADMIN)
+            }
+        }
+        if (needsSafe) {
+            buttons += R.string.backup_setup_restricted_safe to {
+                com.supernova.launcher.features.Codes.change(activity, com.supernova.launcher.features.Codes.Kind.SAFE)
+            }
+        }
+        buttons.forEach { (label, action) ->
+            if (buttons.firstOrNull()?.first == label) {
+                dialog.setPositiveButton(label) { _, _ -> action() }
+            } else {
+                dialog.setNeutralButton(label) { _, _ -> action() }
+            }
+        }
+        dialog.setNegativeButton(R.string.backup_setup_restricted_later, null)
+        dialog.show()
+    }
+
     private fun displayName(uri: Uri): String? = runCatching {
         activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
@@ -139,7 +172,10 @@ class BackupTransfer(
             }
             outcome.onSuccess { result ->
                 Toast.makeText(app, result.summary(app.resources), Toast.LENGTH_LONG).show()
-                if (!activity.isDestroyed) onImported()
+                if (!activity.isDestroyed) {
+                    onImported()
+                    offerCodeSetup(result)
+                }
             }.onFailure {
                 Toast.makeText(
                     app, app.getString(R.string.backup_import_failed, it.reason(app)), Toast.LENGTH_LONG

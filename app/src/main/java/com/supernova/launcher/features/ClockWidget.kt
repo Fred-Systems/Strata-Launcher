@@ -40,7 +40,6 @@ class ClockWidgetProvider : AppWidgetProvider() {
             // Blends into the wallpaper by default (70%); the setup slider
             // adjusts it. (This provider never applied the blend before.)
             FeatureStore.clockBlendAmount(context, id)
-            applyBlend(views, R.id.widget_clock_root, context, id)
             applyTextScale(
                 views, context, id,
                 mapOf(

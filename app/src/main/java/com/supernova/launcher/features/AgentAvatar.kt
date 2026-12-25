@@ -95,17 +95,22 @@ class AgentAvatarView(context: Context, attrs: AttributeSet? = null) : FrameLayo
     fun showBuiltin(style: String) {
         loadGeneration++
         image.visibility = View.GONE
+        builtin.alpha = 1f
         builtin.visibility = View.VISIBLE
         builtin.style = style
     }
 
-    // Shows a DiceBear config, fetching its render when needed. A failed
-    // fetch (offline) falls back to the built-in style so the agent never
-    // loses its face.
+    // Shows a DiceBear config, fetching its render when needed. The
+    // built-in face stays underneath until the render lands, so the view
+    // is never a blank box — on a slow or dead network the built-in face
+    // simply stays.
     fun showDiceBear(config: DiceBearConfig) {
         val generation = ++loadGeneration
-        builtin.visibility = View.GONE
-        image.visibility = View.VISIBLE
+        // Placeholder: the built-in face, dimmed, until the render arrives.
+        builtin.style = FeatureStore.avatarStyle(context)
+        builtin.visibility = View.VISIBLE
+        builtin.alpha = PLACEHOLDER_ALPHA
+        image.visibility = View.INVISIBLE
         image.setImageBitmap(null)
         scope.launch {
             val bitmap = withContext(Dispatchers.IO) {
@@ -115,8 +120,11 @@ class AgentAvatarView(context: Context, attrs: AttributeSet? = null) : FrameLayo
                 if (generation != loadGeneration) return@post
                 if (bitmap != null) {
                     image.setImageBitmap(bitmap)
+                    image.visibility = View.VISIBLE
+                    builtin.visibility = View.GONE
+                    builtin.alpha = 1f
                 } else {
-                    showBuiltin(FeatureStore.avatarStyle(context))
+                    builtin.alpha = 1f
                 }
             }
         }
@@ -174,6 +182,9 @@ class AgentAvatarView(context: Context, attrs: AttributeSet? = null) : FrameLayo
     }
 
     companion object {
+        // Dimmed built-in face shown while a DiceBear render loads.
+        private const val PLACEHOLDER_ALPHA = 0.35f
+
         private const val DEFAULT_SIZE_DP = 56
     }
 }

@@ -21,6 +21,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -84,6 +85,16 @@ class AiActivity : AppCompatActivity() {
     private lateinit var confirmLabelView: TextView
     private lateinit var liveStatus: TextView
     private lateinit var liveImage: ImageView
+    private lateinit var thinkingButton: android.widget.TextView
+    private lateinit var thinkingPanel: LinearLayout
+    private lateinit var thinkingStatusChip: TextView
+    private lateinit var thinkingTaskView: TextView
+    private lateinit var thinkingElapsed: TextView
+    private lateinit var thinkingStepsColumn: LinearLayout
+    private lateinit var thinkingEmpty: TextView
+    private val thinkingExpanded = HashSet<Int>()
+    private var thinkingTicker: Runnable? = null
+    private val thinkingHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private val recorder = ScreenRecorder()
     // Registered in onCreate (not a field initializer) so the registry is
@@ -92,6 +103,7 @@ class AiActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AgentActivityLog.attach(applicationContext)
         projectionLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
@@ -140,6 +152,7 @@ class AiActivity : AppCompatActivity() {
                 chatId = chat.id
                 tempChat = null
             }
+            ensureLiveModel()
             val ask = intent.getStringExtra(EXTRA_ASK)?.trim().orEmpty()
             if (FeatureStore.aiName(this).isBlank()) {
                 // Never let the first-run naming dialog take the screen down:
@@ -169,6 +182,88 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("MagicNumber", "LongMethod")
+    private fun buildThinkingPanel(messagesFrame: android.widget.FrameLayout) {
+        thinkingPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(0xFF14151A.toInt())
+            setPadding(NovaUi.dp(this@AiActivity, 14), NovaUi.dp(this@AiActivity, 10),
+                NovaUi.dp(this@AiActivity, 14), NovaUi.dp(this@AiActivity, 10))
+        }
+        run {
+            val header = NovaUi.row(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            val title = TextView(this).apply {
+                text = "Thinking"
+                textSize = 16f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(Color.WHITE)
+            }
+            header.addView(title)
+            thinkingStatusChip = TextView(this).apply {
+                text = "Idle"
+                textSize = 11f
+                setTextColor(Color.WHITE)
+                setPadding(NovaUi.dp(this@AiActivity, 10), NovaUi.dp(this@AiActivity, 3),
+                    NovaUi.dp(this@AiActivity, 10), NovaUi.dp(this@AiActivity, 3))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = NovaUi.dp(this@AiActivity, 10).toFloat()
+                    setColor(0xFF2E5AAC.toInt())
+                }
+            }
+            header.addView(thinkingStatusChip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = NovaUi.dp(this@AiActivity, 10) })
+            header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            header.addView(NovaUi.smallButton(this, "Clear") {
+                AgentActivityLog.clear()
+                thinkingExpanded.clear()
+                refreshThinkingPanel()
+            })
+            header.addView(NovaUi.smallButton(this, "Close") { toggleThinkingPanel(false) })
+            thinkingPanel.addView(header)
+        }
+        thinkingTaskView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.argb(200, 255, 255, 255))
+            maxLines = 2
+            setPadding(0, NovaUi.dp(this@AiActivity, 6), 0, 0)
+        }
+        thinkingPanel.addView(thinkingTaskView)
+        thinkingElapsed = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.argb(150, 255, 255, 255))
+            setPadding(0, NovaUi.dp(this@AiActivity, 2), 0, NovaUi.dp(this@AiActivity, 4))
+        }
+        thinkingPanel.addView(thinkingElapsed)
+        val stepsScroll = ScrollView(this).apply {
+            clipToPadding = false
+        }
+        thinkingStepsColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        thinkingEmpty = TextView(this).apply {
+            text = "Nothing to show yet. When the agent works on a task, its steps appear here."
+            textSize = 13f
+            setTextColor(Color.argb(140, 255, 255, 255))
+            setPadding(0, NovaUi.dp(this@AiActivity, 40), 0, 0)
+            gravity = Gravity.CENTER
+        }
+        thinkingStepsColumn.addView(thinkingEmpty)
+        stepsScroll.addView(thinkingStepsColumn)
+        thinkingPanel.addView(stepsScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        val footnote = TextView(this).apply {
+            text = "Stored on this phone only. Secrets are hidden; screenshots stay in this chat."
+            textSize = 10f
+            setTextColor(Color.argb(120, 255, 255, 255))
+            setPadding(0, NovaUi.dp(this@AiActivity, 6), 0, 0)
+        }
+        thinkingPanel.addView(footnote)
+        messagesFrame.addView(thinkingPanel, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true
@@ -176,6 +271,16 @@ class AiActivity : AppCompatActivity() {
         AiEngine.activeChatId = chatId
         refreshHeader()
         refreshMessages()
+        syncThinkingButton()
+        if (::thinkingPanel.isInitialized && !FeatureStore.agentThinkingEnabled(this) &&
+            thinkingPanel.visibility == View.VISIBLE
+        ) {
+            thinkingPanel.visibility = View.GONE
+        }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_THINKING, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_THINKING)
+            openThinkingPanel()
+        }
         // Back in the chat while the agent still works (expanded from the
         // panel, or returned from another app): the floating stop button
         // is over everything again, unless the panel itself is up.
@@ -186,6 +291,23 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_THINKING, false)) {
+            intent.removeExtra(EXTRA_OPEN_THINKING)
+            openThinkingPanel()
+        }
+    }
+
+    private fun openThinkingPanel() {
+        if (!FeatureStore.agentThinkingEnabled(this)) {
+            toast("Show Agent Thinking is off in AI settings.")
+            return
+        }
+        toggleThinkingPanel(true)
+    }
+
     override fun onPause() {
         resumed = false
         AiEngine.chatVisible = false
@@ -193,6 +315,7 @@ class AiActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        thinkingTicker?.let { thinkingHandler.removeCallbacks(it) }
         AgentOverlay.hide()
         AgentStopButton.hide()
         if (recorder.isRecording) recorder.stopAndSave(this)
@@ -310,6 +433,10 @@ class AiActivity : AppCompatActivity() {
         liveRow.addView(NovaUi.smallButton(this, "Hide") {
             liveImage.visibility = if (liveImage.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         })
+        thinkingButton = NovaUi.smallButton(this, "Thinking") { toggleThinkingPanel() }.apply {
+            visibility = if (FeatureStore.agentThinkingEnabled(this@AiActivity)) View.VISIBLE else View.GONE
+        }
+        liveRow.addView(thinkingButton)
         liveRow.addView(NovaUi.smallButton(this, "Stop") { stopAgentTask() })
         liveRow.addView(NovaUi.smallButton(this, "Minimize") {
             val shown = AgentOverlay.show(this, onStop = { AgentControl.stopRequested = true }) {}
@@ -421,6 +548,9 @@ class AiActivity : AppCompatActivity() {
         scroll.setOnScrollChangeListener { _, _, _, _, _ ->
             toBottom.visibility = if (scroll.canScrollVertically(1)) View.VISIBLE else View.GONE
         }
+        // The Thinking panel: the agent's steps, live. Covers the chat
+        // area when open; the composer (and Stop) stay reachable below it.
+        buildThinkingPanel(messagesFrame)
         root.addView(messagesFrame, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ))
@@ -499,6 +629,27 @@ class AiActivity : AppCompatActivity() {
             input.hint = if (agentMode) "Tell the agent what to do..." else "Message $name..."
         }
         refreshTempRow()
+    }
+
+    // Picks a live model for the current provider when none is saved yet:
+    // on first open, after switching providers, or after adding a key. The
+    // choice happens in the background; the fallback in AiClient covers the
+    // meantime, and the header updates once the list arrives.
+    private fun ensureLiveModel() {
+        val context = this
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (FeatureStore.model(context).isNotBlank()) return@launch
+            val provider = AiProvider.of(FeatureStore.providerId(context))
+            val key = FeatureStore.apiKey(context, provider.name)
+            val models = AiClient.fetchModels(context, provider, key).getOrNull().orEmpty()
+            val first = models.firstOrNull() ?: return@launch
+            // The user may have picked one while the fetch was in flight.
+            if (FeatureStore.model(context).isNotBlank()) return@launch
+            FeatureStore.setModel(context, first)
+            withContext(Dispatchers.Main) {
+                if (!isFinishing && ::modelLabel.isInitialized) refreshHeader()
+            }
+        }
     }
 
     private fun applyVoiceButtonVisibility() {
@@ -1582,12 +1733,23 @@ class AiActivity : AppCompatActivity() {
         agentRunning = false
         AgentOverlay.hide()
         AgentStopButton.hide()
+        thinkingTicker?.let { thinkingHandler.removeCallbacks(it) }
         if (::avatar.isInitialized) avatar.state = AvatarState.IDLE
         setThinking(false)
         if (::stopTaskButton.isInitialized) stopTaskButton.visibility = View.GONE
         if (::liveStatus.isInitialized) liveStatus.text = "Agent stopped."
+        if (::thinkingPanel.isInitialized && thinkingPanel.visibility == View.VISIBLE) {
+            refreshThinkingPanel()
+        }
         appendAssistant("Agent stopped.")
         toast("Agent stopped.")
+    }
+
+    private fun syncThinkingButton() {
+        if (::thinkingButton.isInitialized) {
+            thinkingButton.visibility =
+                if (FeatureStore.agentThinkingEnabled(this)) View.VISIBLE else View.GONE
+        }
     }
 
     // One agent step, on the UI thread: the live panel, the confirmation
@@ -1595,6 +1757,9 @@ class AiActivity : AppCompatActivity() {
     // (focused while a committal step waits, working through the rest).
     private fun onAgentStepUi(update: AgentEngine.StepUpdate) {
         runOnUiThread {
+            if (::thinkingPanel.isInitialized && thinkingPanel.visibility == View.VISIBLE) {
+                refreshThinkingPanel()
+            }
             liveStatus.text = update.status
             if (::avatar.isInitialized) {
                 avatar.state = if (update.confirmAction != null) {
@@ -1619,6 +1784,182 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    // -- Thinking panel -------------------------------------------------------
+
+    @Suppress("MagicNumber")
+    private fun toggleThinkingPanel(show: Boolean? = null) {
+        if (!::thinkingPanel.isInitialized) return
+        val showIt = show ?: (thinkingPanel.visibility != View.VISIBLE)
+        if (showIt && !FeatureStore.agentThinkingEnabled(this)) {
+            toast("Show Agent Thinking is off in AI settings.")
+            return
+        }
+        thinkingPanel.visibility = if (showIt) View.VISIBLE else View.GONE
+        if (showIt) {
+            refreshThinkingPanel()
+            startThinkingTicker()
+        } else {
+            thinkingTicker?.let { thinkingHandler.removeCallbacks(it) }
+        }
+    }
+
+    @Suppress("MagicNumber")
+    private fun startThinkingTicker() {
+        thinkingTicker?.let { thinkingHandler.removeCallbacks(it) }
+        val tick = object : Runnable {
+            override fun run() {
+                if (!::thinkingPanel.isInitialized || thinkingPanel.visibility != View.VISIBLE) return
+                refreshElapsed()
+                thinkingHandler.postDelayed(this, 1000)
+            }
+        }
+        thinkingTicker = tick
+        thinkingHandler.postDelayed(tick, 1000)
+    }
+
+    @Suppress("MagicNumber")
+    private fun formatElapsed(ms: Long): String {
+        val total = (ms / 1000).coerceAtLeast(0)
+        val minutes = total / 60
+        val seconds = total % 60
+        return if (minutes > 0) String.format(java.util.Locale.US, "%d:%02d elapsed", minutes, seconds)
+        else String.format(java.util.Locale.US, "%ds elapsed", seconds)
+    }
+
+    @Suppress("MagicNumber")
+    private fun refreshElapsed() {
+        if (!::thinkingElapsed.isInitialized) return
+        val run = AgentActivityLog.snapshot().run ?: return
+        val end = run.endedAtMs ?: System.currentTimeMillis()
+        val steps = run.entries.size
+        thinkingElapsed.text = "${formatElapsed(end - run.startedAtMs)} · $steps step${if (steps == 1) "" else "s"}"
+    }
+
+    @Suppress("MagicNumber")
+    private fun refreshThinkingPanel() {
+        if (!::thinkingStepsColumn.isInitialized) return
+        val snapshot = AgentActivityLog.snapshot()
+        val run = snapshot.run
+        thinkingTaskView.text = run?.instruction?.take(220)?.let { "“$it”" }.orEmpty()
+        thinkingStatusChip.text = when {
+            snapshot.running -> "Working…"
+            run?.outcome == null -> "Idle"
+            isFailureOutcome(run.outcome) -> "Stopped"
+            else -> "Done"
+        }
+        thinkingStatusChip.setBackgroundColor(
+            when {
+                snapshot.running -> 0xFF1D4ED8.toInt()
+                run?.outcome == null -> 0xFF3F4A5A.toInt()
+                isFailureOutcome(run.outcome) -> 0xFF7F2D2D.toInt()
+                else -> 0xFF14532D.toInt()
+            }
+        )
+        refreshElapsed()
+        thinkingStepsColumn.removeAllViews()
+        if (run == null || run.entries.isEmpty()) {
+            thinkingStepsColumn.addView(thinkingEmpty)
+            return
+        }
+        thinkingEmpty.visibility = View.GONE
+        run.entries.forEach { entry -> thinkingStepsColumn.addView(thinkingRow(entry)) }
+    }
+
+    private fun isFailureOutcome(outcome: String): Boolean =
+        outcome.startsWith("I ran out", ignoreCase = true) ||
+            outcome.startsWith("The agent", ignoreCase = true) ||
+            outcome.startsWith("Stopped", ignoreCase = true)
+
+    @Suppress("MagicNumber")
+    private fun thinkingTexts(entry: com.supernova.launcher.features.AgentStepEntry): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@AiActivity).apply {
+                text = entry.title
+                textSize = 13.5f
+                setTextColor(Color.WHITE)
+                maxLines = 2
+            })
+            addView(TextView(this@AiActivity).apply {
+                val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date(entry.atMs))
+                val duration = entry.durationMs?.let { ms ->
+                    if (ms >= 1000) String.format(java.util.Locale.US, " · %.1fs", ms / 1000.0) else " · <1s"
+                }.orEmpty()
+                text = "step ${entry.index} · $time$duration"
+                textSize = 10.5f
+                setTextColor(Color.argb(150, 255, 255, 255))
+            })
+        }
+
+    @Suppress("MagicNumber")
+    private fun thinkingRow(entry: com.supernova.launcher.features.AgentStepEntry): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, NovaUi.dp(this@AiActivity, 6), 0, NovaUi.dp(this@AiActivity, 6))
+            setOnClickListener {
+                if (thinkingExpanded.contains(entry.index)) thinkingExpanded.remove(entry.index)
+                else thinkingExpanded.add(entry.index)
+                refreshThinkingPanel()
+            }
+        }
+        val head = NovaUi.row(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val dot = TextView(this).apply {
+            text = "●"
+            textSize = 14f
+            setTextColor(thinkingDotColor(entry.state))
+            setPadding(0, 0, NovaUi.dp(this@AiActivity, 8), 0)
+        }
+        head.addView(dot)
+        val texts = thinkingTexts(entry)
+        head.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val chevron = TextView(this).apply {
+            text = if (thinkingExpanded.contains(entry.index)) "▲" else "▼"
+            textSize = 10f
+            setTextColor(Color.argb(150, 255, 255, 255))
+        }
+        head.addView(chevron)
+        row.addView(head)
+        if (thinkingExpanded.contains(entry.index)) {
+            row.addView(thinkingDetail(entry))
+        }
+        // Hairline separator between steps.
+        val divider = View(this).apply { setBackgroundColor(0x14FFFFFF) }
+        row.addView(divider, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 1)
+        ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) })
+        return row
+    }
+
+    private fun thinkingDotColor(state: String): Int = when (state) {
+        "working" -> 0xFF60A5FA.toInt()
+        "waiting", "skipped" -> 0xFFFBBF24.toInt()
+        "done" -> 0xFF34D399.toInt()
+        "failed" -> 0xFFF87171.toInt()
+        else -> 0xFF9CA3AF.toInt()
+    }
+
+    @Suppress("MagicNumber")
+    private fun thinkingDetail(entry: com.supernova.launcher.features.AgentStepEntry): View {
+        val detail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(NovaUi.dp(this@AiActivity, 24), NovaUi.dp(this@AiActivity, 4), 0, 0)
+        }
+        fun line(label: String, value: String?) {
+            if (value.isNullOrBlank()) return
+            val t = TextView(this).apply {
+                text = "$label: $value"
+                textSize = 11.5f
+                setTextColor(Color.argb(190, 255, 255, 255))
+            }
+            detail.addView(t)
+        }
+        line("Tool", entry.action)
+        line("Detail", entry.detail)
+        line("Result", entry.result)
+        return detail
+    }
+
     // The floating stop button (on by default): over everything while the
     // agent works, unless the minimized panel is up instead. Needs Display
     // over other apps; without it, nothing shows (the panel's own
@@ -1637,16 +1978,30 @@ class AiActivity : AppCompatActivity() {
         else -> AvatarState.ERROR
     }
 
-    private fun runAgent(instruction: String) {
+    @Suppress("MagicNumber")
+    // Arming the agent UI for a fresh task: panel, stop button, the
+    // Thinking button's setting, and a clean expansion state.
+    private fun armAgentUi(instruction: String) {
         AgentControl.stopRequested = false
         agentRunning = true
         val panelOn = FeatureStore.agentPanelEnabled(this)
         livePanel.visibility = if (panelOn) View.VISIBLE else View.GONE
         showFloatingStopIfEnabled()
         if (::stopTaskButton.isInitialized) stopTaskButton.visibility = View.VISIBLE
+        syncThinkingButton()
+        // A fresh task: collapse the panel's expansion state, keep it live if
+        // it was open.
+        thinkingExpanded.clear()
+        if (::thinkingPanel.isInitialized && thinkingPanel.visibility == View.VISIBLE) {
+            refreshThinkingPanel()
+        }
         liveStatus.text = "Starting agent..."
         setThinking(true)
         appendUser(instruction)
+    }
+
+    private fun runAgent(instruction: String) {
+        armAgentUi(instruction)
         refreshMessages()
         messagesScroll?.scrollTo(0, 0)
         agentJob?.cancel()
@@ -1660,6 +2015,9 @@ class AiActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 agentRunning = false
                 AgentStopButton.hide()
+                if (::thinkingPanel.isInitialized && thinkingPanel.visibility == View.VISIBLE) {
+                    refreshThinkingPanel()
+                }
                 if (::avatar.isInitialized) {
                     avatar.state = agentFinishState(result)
                 }
@@ -1791,6 +2149,18 @@ class AiActivity : AppCompatActivity() {
             }
             column.addView(styleRow)
         }
+        column.addView(NovaUi.body(this, "Or a DiceBear face — tap to wear it:"))
+        val diceScroll = android.widget.HorizontalScrollView(this)
+        fun refillDice() {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            DiceBear.randomBatch(6, seed = FeatureStore.aiName(this@AiActivity).ifBlank { null })
+                .forEach { config -> row.addView(diceThumb(config, onSelect = { chosen -> saveDiceAvatar(chosen) })) }
+            diceScroll.removeAllViews()
+            diceScroll.addView(row)
+        }
+        refillDice()
+        column.addView(diceScroll)
+        column.addView(NovaUi.smallButton(this, "More faces") { refillDice() })
         var dlg: android.app.Dialog? = null
         column.addView(NovaUi.button(this, "Save name") {
             val value = nameInput.text.toString().trim()
@@ -1811,7 +2181,7 @@ class AiActivity : AppCompatActivity() {
     private fun showAvatarPicker() {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         column.addView(NovaUi.body(this,
-            "Pick my face. DiceBear suggestions first — tap one, hit Save, done. " +
+            "Pick my face. DiceBear suggestions first — tap one and it's saved. " +
                 "Or describe one and I will design it. I also change it when you ask in chat or tell the agent to."))
         // The choice being previewed: a DiceBear config, a built-in style,
         // or (untouched) whatever is already saved.
@@ -1840,7 +2210,8 @@ class AiActivity : AppCompatActivity() {
             preview.showBuiltin(style)
         }
         // DiceBear suggestions, an AI-designed face, then the drawn styles.
-        avatarDiceSection(column) { config -> selectDice(config) }
+        // Tapping a suggestion wears it right away (and it sticks).
+        avatarDiceSection(column) { config -> selectDice(config); saveDiceAvatar(config) }
         avatarAiSection(column) { config -> selectDice(config) }
         avatarOptionsSection(column) { style -> selectBuiltin(style) }
         var dlg: android.app.Dialog? = null
@@ -1887,37 +2258,86 @@ class AiActivity : AppCompatActivity() {
     ) {
         status.text = "Loading suggestions…"
         grid.removeAllViews()
+        var failures = 0
         val batch = DiceBear.randomBatch(
             DICE_BATCH_COUNT,
             seed = FeatureStore.aiName(this).ifBlank { null }
         )
         batch.chunked(DICE_GRID_COLS).forEach { chunk ->
             val row = NovaUi.row(this)
-            chunk.forEach { config -> row.addView(diceThumb(config, onSelect)) }
+            chunk.forEach { config ->
+                row.addView(diceThumb(config, onSelect, onFail = {
+                    failures += 1
+                    if (failures == 1) status.text = "Some faces did not load — check the connection."
+                }))
+            }
             grid.addView(row)
         }
-        status.text = "Tap one to preview it above."
+        if (failures == 0) status.text = "Tap a face to wear it."
     }
 
-    private fun diceThumb(config: DiceBearConfig, onSelect: (DiceBearConfig) -> Unit): View {
-        val thumb = android.widget.ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                NovaUi.dp(this@AiActivity, DICE_THUMB_DP), NovaUi.dp(this@AiActivity, DICE_THUMB_DP)
-            ).apply {
+    // A DiceBear face tile: a neutral placeholder (the style's initial) under
+    // the render, so a slow or dead network never shows an empty box. The
+    // bitmap is fetched at the shared size so one cache serves every surface.
+    @Suppress("MagicNumber")
+    private fun diceThumb(
+        config: DiceBearConfig,
+        onSelect: (DiceBearConfig) -> Unit,
+        onFail: (() -> Unit)? = null
+    ): View {
+        val sizePx = NovaUi.dp(this@AiActivity, DICE_THUMB_DP)
+        val placeholder = TextView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
+            gravity = Gravity.CENTER
+            text = config.style.take(1).uppercase()
+            textSize = 24f
+            setTextColor(0xCCFFFFFF.toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(0x33445566)
+            }
+        }
+        val face = android.widget.ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            visibility = View.INVISIBLE
+            contentDescription = config.style
+        }
+        val cell = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
                 marginEnd = NovaUi.dp(this@AiActivity, DICE_THUMB_GAP_DP)
                 bottomMargin = NovaUi.dp(this@AiActivity, DICE_THUMB_GAP_DP)
             }
-            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            isClickable = true
             contentDescription = config.style
             setOnClickListener { onSelect(config) }
+            addView(placeholder)
+            addView(face)
         }
         lifecycleScope.launch(Dispatchers.IO) {
-            val bitmap = DiceBear.fetchBitmap(this@AiActivity, config, DICE_THUMB_PX)
+            val bitmap = DiceBear.fetchBitmap(this@AiActivity, config)
             withContext(Dispatchers.Main) {
-                if (bitmap != null) thumb.setImageBitmap(bitmap)
+                if (bitmap != null) {
+                    face.setImageBitmap(bitmap)
+                    face.visibility = View.VISIBLE
+                    placeholder.visibility = View.GONE
+                } else {
+                    // Still tappable — saving a face that failed to load
+                    // retries the fetch when it is next drawn.
+                    onFail?.invoke()
+                }
             }
         }
-        return thumb
+        return cell
+    }
+
+
+    private fun saveDiceAvatar(config: DiceBearConfig) {
+        FeatureStore.setDiceBearAvatar(this, config)
+        FeatureStore.setDiceBearDraft(this, config)
+        refreshHeader()
+        refreshMessages()
+        toast("Avatar saved.")
     }
 
     // The Create-with-AI section of the avatar picker: describe a face,
@@ -2532,6 +2952,7 @@ class AiActivity : AppCompatActivity() {
                 val marker = if (provider == current) "* " else ""
                 column.addView(NovaUi.smallButton(this, "$marker${provider.label}") {
                     FeatureStore.setProviderId(this, provider.name); fill(); refreshHeader()
+                    ensureLiveModel()
                 })
             }
             if (current == AiProvider.CUSTOM) {
@@ -2565,6 +2986,7 @@ class AiActivity : AppCompatActivity() {
                     val value = keyInput.text.toString().trim()
                     if (value.isNotBlank()) {
                         FeatureStore.addApiKey(this, current.name, value); fill(); toast("Key saved on this phone.")
+                        ensureLiveModel()
                     }
                 })
             }
@@ -2870,7 +3292,6 @@ class AiActivity : AppCompatActivity() {
         // the render size a thumbnail is fetched at.
         private const val DICE_BATCH_COUNT = 12
         private const val DICE_GRID_COLS = 4
-        private const val DICE_THUMB_PX = 128
         private const val DICE_THUMB_DP = 64
         private const val DICE_THUMB_GAP_DP = 6
         private const val AVATAR_CARD_THUMB_DP = 56
@@ -2886,6 +3307,8 @@ class AiActivity : AppCompatActivity() {
         // Opens a new side chat with this title (a feed post's Discuss).
         const val EXTRA_NEW_SIDE_CHAT = "nova_new_side_chat_title"
         const val EXTRA_CHAT_ID = "nova_chat_id"
+        // Open with the agent's Thinking panel up (the overlay's Thinking button).
+        const val EXTRA_OPEN_THINKING = "nova_open_thinking"
     }
 }
 

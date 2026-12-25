@@ -3,9 +3,9 @@
     android:id="@+id/widget_carousel_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_nova_widget_card"
     android:orientation="vertical"
-    android:padding="8dp">
+    android:paddingHorizontal="20dp"
+    android:paddingVertical="18dp">
 
     <!-- Music-carousel style: the previous app peeks on the left, the
          current app is big in the middle, the next peeks on the right.

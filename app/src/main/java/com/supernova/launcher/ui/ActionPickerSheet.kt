@@ -51,6 +51,7 @@ sealed class ActionPick {
 // with icons - the launcher's own actions, every app (hidden ones too; an app
 // kept out of the drawer is exactly the one a gesture should reach), and the
 // apps' shortcut screens (a direct dial, a Maps route, a Gmail label).
+@Suppress("TooManyFunctions")
 class ActionPickerSheet private constructor(
     private val context: Context,
     private val viewModel: LauncherViewModel,
@@ -71,6 +72,9 @@ class ActionPickerSheet private constructor(
 
     private val sheet = Sheets.open(context)
     private val adapter = RowAdapter(context.getColor(R.color.textPrimary))
+    // Per-tab rows, cached as the user switches tabs; cleared when a code
+    // is entered so every tab rebuilds under the new rules.
+    private var builtRows: Array<List<Row>?>? = null
 
     private fun picked(pick: ActionPick) {
         sheet.dismiss()
@@ -108,7 +112,8 @@ class ActionPickerSheet private constructor(
             addTab(newTab().setText(R.string.picker_tab_shortcuts))
         }
         root.addView(tabs)
-        val built = arrayOfNulls<List<Row>>(TAB_COUNT)
+        builtRows = arrayOfNulls(TAB_COUNT)
+        val built = builtRows!!
         val refilter = showSearchable(root, search, list) {
             val tab = tabs.selectedTabPosition.coerceAtLeast(0)
             built[tab] ?: rowsFor(tab).also { built[tab] = it }
@@ -155,7 +160,16 @@ class ActionPickerSheet private constructor(
             empty.text = context.getString(R.string.widget_search_no_matches, query)
             empty.visibility = if (adapter.rows.isEmpty()) View.VISIBLE else View.GONE
         }
-        search.doAfterTextChanged { refilter() }
+        search.doAfterTextChanged { editable ->
+            val query = editable?.toString().orEmpty()
+            if (consumeRevealCode(query)) {
+                // The field keeps the code otherwise; clear it and let the
+                // clear re-trigger this listener with an empty query.
+                editable?.clear()
+                return@doAfterTextChanged
+            }
+            refilter()
+        }
         // The keyboard's Search key just puts it away: the list is the answer.
         search.setOnEditorActionListener { view, _, _ ->
             view.hideKeyboardForWindow()
@@ -167,6 +181,30 @@ class ActionPickerSheet private constructor(
         sheet.show()
         return refilter
     }
+
+    // A restricted/Safe code typed into the search field reveals the
+    // hidden apps everywhere in this sheet instead of filtering.
+    private fun consumeRevealCode(query: String): Boolean =
+        when (val result = com.supernova.launcher.ui.RevealRules.handleCode(context, query)) {
+            is com.supernova.launcher.ui.RevealRules.CodeResult.None -> false
+            is com.supernova.launcher.ui.RevealRules.CodeResult.SafeStage -> {
+                builtRows?.fill(null)
+                android.widget.Toast.makeText(
+                    context,
+                    if (result.stage >= 2) "Restricted apps shown too."
+                    else "All except restricted apps shown. Enter the code again for those.",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                true
+            }
+            com.supernova.launcher.ui.RevealRules.CodeResult.Unlocked -> {
+                builtRows?.fill(null)
+                android.widget.Toast.makeText(
+                    context, "Restricted apps shown.", android.widget.Toast.LENGTH_SHORT
+                ).show()
+                true
+            }
+        }
 
     private fun fitAboveKeyboard(root: View, frame: View, listHeight: Int) {
         sheet.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
@@ -188,9 +226,16 @@ class ActionPickerSheet private constructor(
 
     private fun launcherRows(): List<Row> {
         val none = Row(null, context.getString(R.string.swipe_none)) { picked(ActionPick.None) }
+        // The launcher's own settings shortcut is never offered inside
+        // Safe Mode, nor anywhere once the user locked Settings behind the
+        // restricted code — reaching Settings stays deliberate.
+        val settingsLocked = com.supernova.launcher.features.FeatureStore.safeLocked(context) ||
+            com.supernova.launcher.features.FeatureStore.settingsLockedUnderCode(context)
         val offered = com.supernova.launcher.gesture.ActionShortcut.offered(
             actions, viewModel.appCatalog().hasPrivateSpace()
-        )
+        ).let { list ->
+            if (settingsLocked) list.filterNot { it == GestureAction.OPEN_SETTINGS } else list
+        }
         val actionRows = offered.map { action ->
             // A folder's own swipe picks a position inside it (the first
             // app); the payload leaves room for others.
@@ -224,7 +269,7 @@ class ActionPickerSheet private constructor(
     }
 
     private fun appRows(): List<Row> =
-        com.supernova.launcher.data.LabelOrder.sorted(viewModel.appsForPicking()) { it.label }.map { app ->
+        com.supernova.launcher.data.LabelOrder.sorted(viewModel.revealPickableApps()) { it.label }.map { app ->
             Row(viewModel.appCatalog().iconFor(app), app.label) { pickAppOrShortcut(app) }
         }
 
@@ -255,6 +300,7 @@ class ActionPickerSheet private constructor(
         val screens = runCatching { pm.queryIntentActivities(Intent(Intent.ACTION_CREATE_SHORTCUT), 0) }
             .getOrDefault(emptyList())
             .filter { it.activityInfo.exported && it.activityInfo.packageName != context.packageName }
+            .filter { com.supernova.launcher.ui.RevealRules.allows(context, it.activityInfo.packageName, emptySet()) }
         return screens
             .map { info -> info to runCatching { info.loadLabel(pm).toString() }.getOrDefault(info.activityInfo.name) }
             .let { labelled -> com.supernova.launcher.data.LabelOrder.sorted(labelled) { (_, label) -> label } }

@@ -5,7 +5,9 @@
     android:id="@+id/widget_apps_area_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_apps_area_frosted">
+    android:paddingHorizontal="10dp"
+    android:paddingVertical="10dp"
+>
 
     <LinearLayout
         android:id="@+id/widget_apps_area_rows"

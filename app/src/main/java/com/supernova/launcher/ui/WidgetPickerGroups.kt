@@ -351,13 +351,18 @@ object WidgetPickerGroups {
         // Inside Safe Mode the assistant, notifications-expansion, feed
         // and usage-statistics shortcuts are not offered at all.
         val safeLockedNow = com.supernova.launcher.features.FeatureStore.safeLocked(context)
+        // The launcher's own settings shortcut is never offered inside
+        // Safe Mode, nor anywhere once Settings is locked behind the
+        // restricted code — reaching Settings stays deliberate.
+        val settingsLockedNow = safeLockedNow ||
+            com.supernova.launcher.features.FeatureStore.settingsLockedUnderCode(context)
         val offered = ActionShortcut.offered(ActionShortcut.homeChoices, hasPrivateSpace)
             .filterNot { action ->
-                safeLockedNow && action in setOf(
+                (safeLockedNow && action in setOf(
                     GestureAction.ASSISTANT,
                     GestureAction.EXPAND_NOTIFICATIONS,
                     GestureAction.OPEN_FEED
-                )
+                )) || (settingsLockedNow && action == GestureAction.OPEN_SETTINGS)
             }
         // Only the row's own icon is drawn up front, so this row is ready
         // to show the moment the sheet opens; the action tiles are drawn

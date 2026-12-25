@@ -402,7 +402,38 @@ class LauncherViewModel(
                     )
                 }
             }
+            // Safe Mode's built-ins (camera, gallery, files, notes, phone
+            // settings) belong inside whenever a Safe code exists, on this
+            // profile's real serial — installs that picked their allow-list
+            // before some of them existed never had them saved.
+            val safeBuiltinsKey = "safe_builtins_v1"
+            if (!com.supernova.launcher.features.FeatureStore.rawFlag(getApplication(), safeBuiltinsKey)) {
+                com.supernova.launcher.features.FeatureStore.setRawFlag(getApplication(), safeBuiltinsKey, true)
+                val app = getApplication<android.app.Application>()
+                if (com.supernova.launcher.features.FeatureStore.safeHasCode(app)) {
+                    val current = com.supernova.launcher.features.FeatureStore.safeAllowedApps(app)
+                    com.supernova.launcher.features.FeatureStore.setSafeAllowedApps(
+                        app, current + com.supernova.launcher.features.FeatureStore.safeBuiltinKeys(app)
+                    )
+                }
+            }
+            // A Safe entry/exit interrupted between its two stores: put the
+            // layout back under the lock flag before anything else reads it.
+            runCatching { repository.reconcileSafeModel() }
             translateSmartFolders()
+            // The smart dock shipped on by default briefly and surprised
+            // everyone it touched: it reshuffled and pulled apps into the
+            // dock without being asked. It now ships off, and any install
+            // that had it on is switched back off once, its dock restored
+            // to how it was before the feature took it over.
+            val habitKey = "habit_dock_off_by_default_v1"
+            if (!com.supernova.launcher.features.FeatureStore.rawFlag(getApplication(), habitKey)) {
+                com.supernova.launcher.features.FeatureStore.setRawFlag(getApplication(), habitKey, true)
+                if (ready.prefs.habitDock) {
+                    preferences.set(Pref.habitDock, false)
+                    runCatching { repository.restoreHabitDock() }
+                }
+            }
         }
         viewModelScope.launch(Dispatchers.Default) {
             repository.modelFlow.map { it.appOverrides }.distinctUntilChanged().collect { overrides ->
@@ -1081,9 +1112,12 @@ class LauncherViewModel(
         if (!repository.modelReadable()) return null
         val model = repository.modelFlow.first()
         val searchBarWidget = preferences.snapshot().searchBarWidgetId
+        // The other mode's stashed layout keeps its bindings too: sweeping
+        // them on this mode's start left that mode with dead widgets.
+        val all = repository.allModelWidgetIds()
         return (model.items.mapNotNull { it.appWidgetId } +
             model.feedCards.mapNotNull { it.appWidgetId } +
-            listOfNotNull(searchBarWidget.takeIf { it != 0 })).toSet()
+            listOfNotNull(searchBarWidget.takeIf { it != 0 })).toSet() + all
     }
 
     // The widgets Android's own restore re-bound under fresh ids: the layout
@@ -1274,10 +1308,8 @@ class LauncherViewModel(
     // Safe Mode (Strata): while locked, only the apps the user allowed inside
     // show anywhere. The memo is bypassed then, since the lock moves often.
     // The built-in Safe camera/gallery always belong in Safe Mode.
-    private fun safeExtraKeys(context: android.content.Context): Set<String> = setOf(
-        "0/${context.packageName}/com.supernova.launcher.features.SafeCameraAlias",
-        "0/${context.packageName}/com.supernova.launcher.features.SafeGalleryAlias"
-    )
+    private fun safeExtraKeys(context: android.content.Context): Set<String> =
+        com.supernova.launcher.features.FeatureStore.safeBuiltinKeys(context)
 
     private fun safeAllowedOnly(apps: List<LaunchableApp>): List<LaunchableApp> {
         val context = getApplication<android.app.Application>()
@@ -1295,6 +1327,7 @@ class LauncherViewModel(
     // just the drawer); admin-locked apps never show, placed or not.
     // Unchanged instance when nothing is filtered, so identity checks hold.
     // Backups read the repository's own model, so nothing is lost.
+    @Suppress("LongMethod")
     private fun novaFilteredModel(
         model: com.supernova.launcher.data.LauncherModel,
         prefs: LauncherPrefs
@@ -1317,7 +1350,20 @@ class LauncherViewModel(
             when (item.itemType) {
                 ItemType.APP -> {
                     val key = keyOf(item)
-                    key !in locked && (allowed.isEmpty() && !safeLocked || key in allowed)
+                    // The Safe code entered (in any picker) widens the home
+                    // screen the same way it widens the widget list: stage
+                    // 1 shows every non-restricted app, stage 2 the
+                    // restricted ones too — otherwise an app placed from a
+                    // revealed picker would vanish here.
+                    val revealStage = if (safeLocked) {
+                        com.supernova.launcher.features.FeatureStore.widgetRevealStage(context)
+                    } else {
+                        0
+                    }
+                    val inAllowed = allowed.isEmpty() && !safeLocked || key in allowed ||
+                        (safeLocked && revealStage >= 1 && key !in locked) ||
+                        (safeLocked && revealStage >= 2)
+                    key !in locked && inAllowed || (safeLocked && revealStage >= 2)
                 }
                 ItemType.SHORTCUT -> {
                     // Launcher-action and activity shortcuts may carry no
@@ -1326,7 +1372,10 @@ class LauncherViewModel(
                     // so both still obey Safe Mode (only allowed apps).
                     val pkg = item.packageName
                     when {
-                        pkg != null && pkg in lockedPkgs -> false
+                        // Strata's own shortcuts never hide behind an own
+                        // alias the admin locked — the same bypass own
+                        // widgets have always had in Safe Mode.
+                        pkg != null && pkg in lockedPkgs && pkg != context.packageName -> false
                         safeLocked -> if (pkg != null) {
                             keyOf(item) in allowed || pkg in allowedPkgs
                         } else if (com.supernova.launcher.gesture.ActionShortcut
@@ -1360,7 +1409,12 @@ class LauncherViewModel(
                         pkg == null || pkg == context.packageName || pkg in allowedPkgs ||
                             (revealStage >= 1 && pkg !in lockedPkgs) || revealStage >= 2
                     } else {
-                        pkg == null || pkg !in lockedPkgs || revealedLocked
+                        // Strata's own widgets show in regular mode even
+                        // when an own alias is admin-locked — they did in
+                        // Safe Mode, and a locked alias must not take the
+                        // whole Strata widget set down with it.
+                        pkg == null || pkg == context.packageName ||
+                            pkg !in lockedPkgs || revealedLocked
                     }
                 }
                 ItemType.FOLDER -> true
@@ -1455,6 +1509,35 @@ class LauncherViewModel(
     // allowed apps pick, so nothing outside it can be placed anywhere.
     fun appsForPicking(): List<LaunchableApp> =
         sortedApps(withOverrides(safeAllowedOnly(state.value.apps.filterNot { it.privateSpace })))
+
+    // What the pickers may show after any code has been entered: like
+    // appsForPicking, but the reveal widens the list — stage 1 (Safe code,
+    // once) shows everything except the restricted apps, stage 2 (second
+    // entry) shows those too, and the admin code unlocks everything in
+    // regular mode. Hidden apps stay hidden throughout.
+    fun revealPickableApps(): List<LaunchableApp> {
+        val base = appsForPicking()
+        val context = getApplication<android.app.Application>()
+        val hidden = state.value.prefs.hiddenApps
+        val isHidden: (LaunchableApp) -> Boolean = { hiddenKey(it) in hidden }
+        if (com.supernova.launcher.features.FeatureStore.safeLocked(context)) {
+            return when (com.supernova.launcher.features.FeatureStore.widgetRevealStage(context)) {
+                2 -> sortedApps(withOverrides(state.value.apps.filterNot { it.privateSpace || isHidden(it) }))
+                1 -> {
+                    val lockedKeys = com.supernova.launcher.features.FeatureStore.lockedApps(context)
+                    sortedApps(withOverrides(state.value.apps.filterNot {
+                        it.privateSpace || isHidden(it) || hiddenKey(it) in lockedKeys
+                    }))
+                }
+                else -> base
+            }
+        }
+        return if (com.supernova.launcher.features.FeatureStore.adminUnlockedRecently(context)) {
+            sortedApps(withOverrides(state.value.apps.filterNot { it.privateSpace || isHidden(it) }))
+        } else {
+            base
+        }
+    }
 
     private fun withOverrides(apps: List<LaunchableApp>): List<LaunchableApp> {
         val overrides = state.value.model.appOverrides
@@ -1599,40 +1682,55 @@ class LauncherViewModel(
         persist { preferences.recordLaunch(hiddenKey(app)) }
     }
 
-    // Once an hour at most: put the dock's first page in the order the
-    // habit learner predicts for now (apps actually in the dock only).
+    // Once an hour at most: rebuild the dock's first page from the apps the
+    // habit learner predicts for this hour and weekday. The user's own dock
+    // is snapshotted on the first apply so turning the setting off puts it
+    // back exactly as it was.
     private var lastHabitHour: Int = -1
 
-    fun applyHabitDockIfEnabled() {
-        if (!state.value.prefs.habitDock) return
-        if (com.supernova.launcher.features.FeatureStore.safeLocked(getApplication())) return
-        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY) * 10 +
-            java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK)
-        if (hour == lastHabitHour) return
-        val predicted = com.supernova.launcher.features.FeatureStore.predictedApps(getApplication(), 8)
-        if (predicted.size < 2) return
-        lastHabitHour = hour
-        persist {
-            val model = repository.modelFlow.first()
-            val dock = model.items
-                .filter { it.container == com.supernova.launcher.data.ContainerType.DOCK && it.page == 0 }
-                .sortedBy { it.rank }
-            if (dock.size < 2) return@persist
-            fun keyOf(item: com.supernova.launcher.data.LauncherItem): String =
-                "${item.userSerial}/${item.packageName}/${item.className}"
-            val inDock = dock.map(::keyOf)
-            val desired = (predicted.filter { it in inDock } +
-                inDock.filter { it !in predicted }).distinct()
-            if (desired == inDock) return@persist
-            for (slot in desired.indices) {
-                val now = repository.modelFlow.first()
-                val current = now.items
-                    .filter { it.container == com.supernova.launcher.data.ContainerType.DOCK && it.page == 0 }
-                    .sortedBy { it.rank }
-                val wanted = current.firstOrNull { keyOf(it) == desired[slot] } ?: continue
-                val occupant = current.firstOrNull { it.rank == slot }
-                if (occupant?.id != wanted.id) {
-                    repository.moveItemToDock(wanted.id, slot)
+    fun setHabitDock(on: Boolean) {
+        viewModelScope.launch {
+            preferences.set(Pref.habitDock, on)
+            if (on) {
+                lastHabitHour = -1
+                applyHabitDockIfEnabled(force = true)
+            } else {
+                runCatching { repository.restoreHabitDock() }
+            }
+        }
+    }
+
+    fun applyHabitDockIfEnabled(force: Boolean = false) {
+        if (!state.value.prefs.habitDock) {
+            lastHabitHour = -1
+        } else if (!com.supernova.launcher.features.FeatureStore.safeLocked(getApplication())) {
+            val now = java.util.Calendar.getInstance()
+            val hourBucket = now.get(java.util.Calendar.HOUR_OF_DAY) * HOUR_BUCKET_SEED +
+                now.get(java.util.Calendar.DAY_OF_WEEK)
+            if (force || hourBucket != lastHabitHour) {
+                applyHabitDockNow(hourBucket, now)
+            }
+        }
+    }
+
+    private fun applyHabitDockNow(hourBucket: Int, now: java.util.Calendar) {
+        val dockCount = state.value.prefs.dockCount
+        val log = com.supernova.launcher.features.FeatureStore.habitLog(getApplication())
+        val predicted = com.supernova.launcher.data.HabitDock.predictedKeys(
+            log, now.get(java.util.Calendar.HOUR_OF_DAY), now.get(java.util.Calendar.DAY_OF_WEEK),
+            System.currentTimeMillis(), dockCount * PREDICTION_POOL
+        )
+        val visible = visibleApps().associateBy { hiddenKey(it) }
+        val picks = predicted.mapNotNull { visible[it] }.take(dockCount)
+        // Not enough launch history yet: leave the dock alone rather than
+        // reshuffling it into a worse one.
+        lastHabitHour = hourBucket
+        if (picks.isNotEmpty()) {
+            viewModelScope.launch {
+                val needed = runCatching { repository.applyHabitDock(picks, dockCount) }.getOrDefault(1)
+                val pages = state.value.prefs.dockPages
+                if (needed > pages) {
+                    preferences.set(Pref.dockPages, needed.coerceAtMost(Pref.DOCK_PAGES_MAX))
                 }
             }
         }
@@ -2005,6 +2103,15 @@ class LauncherViewModel(
         viewModelScope.launch { if (repository.removePage(page)) onRemoved?.invoke() }
     }
 
+    // Whether the page holds anything in the STORED model. The display
+    // model filters locked apps out, so a page holding only those looks
+    // empty on screen while storage is occupied — routing the delete by
+    // the display made it silently refuse. Always ask storage.
+    suspend fun storedPageOccupied(page: Int): Boolean =
+        repository.modelFlow.first().items.any {
+            it.container == com.supernova.launcher.data.ContainerType.WORKSPACE && it.page == page
+        }
+
     // A page with its content (#215); onRemoved hears what went, for Undo.
     fun removePageWithItems(page: Int, onRemoved: (com.supernova.launcher.data.RemovedPage) -> Unit) {
         viewModelScope.launch { repository.removePageWithItems(page)?.let(onRemoved) }
@@ -2239,6 +2346,10 @@ class LauncherViewModel(
     }
 
     private companion object {
+        // Habit dock: hour bucket width in the dedupe key, and how many
+        // candidates to score per slot before picking dockCount of them.
+        const val HOUR_BUCKET_SEED = 10
+        const val PREDICTION_POOL = 3
         // The session's automatic backup: the first write and one retry.
         const val AUTO_BACKUP_TRIES = 2
         // The icon size settings' top.

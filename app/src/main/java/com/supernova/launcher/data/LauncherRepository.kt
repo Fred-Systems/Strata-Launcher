@@ -102,9 +102,13 @@ class LauncherRepository(private val context: Context) {
             if (values[StoreKeys.safeModelActive] == true) return
             val currentRaw = values[StoreKeys.model]
             val storedSafe = values[StoreKeys.safeModel]
+            // The built-in Strata apps always belong, whatever the saved
+            // allow-list says — callers pass only what the user picked.
+            val effectiveAllowed = allowed +
+                com.supernova.launcher.features.FeatureStore.safeBuiltinKeys(context)
             val safeRaw = storedSafe?.takeIf { decode(it) != null } ?: run {
                 val current = decode(currentRaw) ?: LauncherModel(version = CURRENT_MODEL_VERSION)
-                json.encodeToString(safeLayoutOf(current, allowed))
+                json.encodeToString(safeLayoutOf(current, effectiveAllowed))
             }
             context.supernovaStore.edit { prefs ->
                 if (currentRaw != null && decode(currentRaw) != null) {
@@ -115,6 +119,36 @@ class LauncherRepository(private val context: Context) {
                 prefs[StoreKeys.safeModelActive] = true
             }
         }
+    }
+
+    // The Safe lock flag and the swapped layout live in two stores written
+    // in sequence; a process death between them leaves them split (adds
+    // landing in the wrong mode's layout). Reconciling at startup puts the
+    // layout back under the flag the user actually entered/exited with.
+    suspend fun reconcileSafeModel() {
+        val locked = com.supernova.launcher.features.FeatureStore.safeLocked(context)
+        val active = context.supernovaStore.data.first()[StoreKeys.safeModelActive] == true
+        when {
+            locked && !active -> enterSafeModel(
+                com.supernova.launcher.features.FeatureStore.safeAllowedApps(context)
+            )
+            !locked && active -> exitSafeModel()
+            else -> Unit
+        }
+    }
+
+    // Every widget id any stored layout points at — the live one plus the
+    // stashed other-mode one. The start-up sweep must keep the other mode's
+    // bindings too, or returning to that mode finds them deleted.
+    suspend fun allModelWidgetIds(): Set<Int> {
+        val values = context.supernovaStore.data.first()
+        val ids = mutableSetOf<Int>()
+        for (key in listOf(StoreKeys.model, StoreKeys.regularModel, StoreKeys.safeModel)) {
+            val model = values[key]?.let { decode(it) } ?: continue
+            model.items.mapNotNullTo(ids) { it.appWidgetId }
+            model.feedCards.mapNotNullTo(ids) { it.appWidgetId }
+        }
+        return ids
     }
 
     suspend fun exitSafeModel() {
@@ -495,6 +529,59 @@ class LauncherRepository(private val context: Context) {
         mutate { current -> movedToDock(current, itemId, rank) }
     }
 
+    // Smart dock: snapshot the current dock the first time it applies, then
+    // rewrite page 0 with the predicted apps and spill the rest over the
+    // following pages. Returns the page count the dock now needs.
+    suspend fun applyHabitDock(predicted: List<LaunchableApp>, dockCount: Int): Int {
+        lock.withLock {
+            val values = context.supernovaStore.data.first()
+            if (com.supernova.launcher.features.FeatureStore.habitDockSnapshot(context) == null) {
+                val dockNow = decode(values[StoreKeys.model])?.items
+                    ?.filter { it.container == ContainerType.DOCK }
+                    .orEmpty()
+                com.supernova.launcher.features.FeatureStore.setHabitDockSnapshot(
+                    context, HabitDock.encodeSnapshot(dockNow)
+                )
+            }
+        }
+        val byKey = predicted.associateBy { HabitDock.keyOf(it) }
+        var needed = 1
+        mutate { current ->
+            val updated = HabitDock.applyPredicted(
+                items = current.items,
+                predicted = predicted.map { HabitDock.keyOf(it) },
+                dockCount = dockCount
+            ) { key ->
+                byKey[key]?.let { app ->
+                    LauncherItem(
+                        id = "${HabitDock.ID_PREFIX}${id()}",
+                        itemType = ItemType.APP,
+                        container = ContainerType.DOCK,
+                        label = app.label,
+                        packageName = app.packageName,
+                        className = app.className,
+                        userSerial = app.userSerial
+                    )
+                }
+            }
+            needed = HabitDock.dockPagesFor(updated.count { it.container == ContainerType.DOCK }, dockCount)
+            current.copy(items = updated)
+        }
+        return needed
+    }
+
+    // Smart dock off: put the user's own dock back exactly as the snapshot
+    // found it and drop the engine's items.
+    suspend fun restoreHabitDock() {
+        val snapshot = com.supernova.launcher.features.FeatureStore.habitDockSnapshot(context) ?: return
+        val parsed = HabitDock.decodeSnapshot(snapshot)
+        val dockCount = LauncherPreferences.decode(context.supernovaStore.data.first()).dockCount
+        mutate { current ->
+            current.copy(items = HabitDock.restoreSnapshot(current.items, parsed, dockCount))
+        }
+        com.supernova.launcher.features.FeatureStore.setHabitDockSnapshot(context, null)
+    }
+
     // The app list went from [before] to [now]: see AppNames and
     // AppRetargets. Icons left on a switched-off activity are looked for on
     // every scan, not only on a change: one may have been left so while the
@@ -803,21 +890,16 @@ class LauncherRepository(private val context: Context) {
         }
     }
 
-    // False when the page wasn't removed: it holds something, or is the last.
+    // False when the page wasn't removed: it holds something (in the stored
+    // model, whatever the filtered view shows), or is the only page shown.
+    // PageRemoval.withoutPage counts pages as the pager shows them, so an
+    // empty gap past pageCount removes too.
     suspend fun removePage(page: Int): Boolean {
         var removed = false
         mutate { current ->
-            val occupied = current.items.any { it.container == ContainerType.WORKSPACE && it.page == page }
-            if (current.pageCount <= 1 || occupied || page !in 0 until current.pageCount) return@mutate current
+            val next = PageRemoval.withoutPage(current, page) ?: return@mutate current
             removed = true
-            current.copy(
-                pageCount = current.pageCount - 1,
-                defaultPage = (if (current.defaultPage > page) current.defaultPage - 1 else current.defaultPage)
-                    .coerceIn(0, current.pageCount - 2),
-                items = current.items.map {
-                    if (it.container == ContainerType.WORKSPACE && it.page > page) it.copy(page = it.page - 1) else it
-                }
-            )
+            next
         }
         return removed
     }
@@ -1092,10 +1174,29 @@ class LauncherRepository(private val context: Context) {
 
     private fun encodeBackup(values: Preferences): String {
         val model = checkNotNull(decode(values[StoreKeys.model])) { "the current layout is unreadable" }
+        // Inside Safe Mode the stored layout is Safe's; the backup carries the
+        // regular one, with Safe's layout in the restricted section.
+        val safeActive = values[StoreKeys.safeModelActive] == true
+        val regular = if (safeActive) {
+            values[StoreKeys.regularModel]?.let { decode(it) } ?: model
+        } else {
+            model
+        }
+        val safeLayout = if (safeActive) {
+            model
+        } else {
+            values[StoreKeys.safeModel]?.let { decode(it) }
+        }
         val payload = BackupPayload(
             exportedAtEpochMs = System.currentTimeMillis(),
-            model = model,
-            prefs = LauncherPreferences.decode(values)
+            model = regular,
+            prefs = LauncherPreferences.decode(values),
+            restricted = RestrictedBackup(
+                lockedApps = com.supernova.launcher.features.FeatureStore.lockedApps(context),
+                safeAllowedApps = com.supernova.launcher.features.FeatureStore.safeAllowedApps(context),
+                safeLayout = safeLayout,
+                safeFeedEnabled = com.supernova.launcher.features.FeatureStore.safeFeedEnabled(context)
+            )
         )
         return json.encodeToString(payload)
     }
@@ -1130,20 +1231,40 @@ class LauncherRepository(private val context: Context) {
         val droppedMissingApps: Int,
         val widgetsNeedingRebind: Int,
         // Another launcher's items Strata has no place for.
-        val leftOut: Int = 0
+        val leftOut: Int = 0,
+        // From the backup's restricted section: apps the backup hid behind the
+        // restricted code, apps it put in Safe Mode, and whether a Safe Mode
+        // layout came along (in effect once a Safe code exists).
+        val lockedRestored: Int = 0,
+        val safeAppsRestored: Int = 0,
+        val safeLayoutRestored: Boolean = false,
+        val hiddenRestored: Int = 0
     ) {
         // What an import tells the user, a sentence for each count:
         // "Restored 12 items. Skipped 1 missing app." Before it is
         // confirmed, the first says what it will restore.
         fun summary(res: Resources, preview: Boolean = false): String {
             val total = if (preview) R.plurals.backup_preview_count else R.plurals.backup_imported_count
-            return listOf(
+            val base = listOf(
                 total to restored,
                 R.plurals.backup_dropped_apps to droppedMissingApps,
                 R.plurals.backup_widgets_rebind to widgetsNeedingRebind,
                 R.plurals.backup_left_out to leftOut
             ).filter { (text, count) -> text == total || count > 0 }
                 .joinToString(" ") { (text, count) -> res.getQuantityString(text, count, count) }
+            val restricted = listOfNotNull(
+                hiddenRestored.takeIf { it > 0 }?.let {
+                    res.getQuantityString(R.plurals.backup_hidden_apps, it, it)
+                },
+                lockedRestored.takeIf { it > 0 }?.let {
+                    res.getQuantityString(R.plurals.backup_restricted_locked, it, it)
+                },
+                safeAppsRestored.takeIf { it > 0 }?.let {
+                    res.getQuantityString(R.plurals.backup_safe_apps, it, it)
+                },
+                if (safeLayoutRestored) res.getString(R.string.backup_safe_layout) else null
+            )
+            return if (restricted.isEmpty()) base else base + " " + restricted.joinToString(" ")
         }
     }
 
@@ -1229,24 +1350,55 @@ class LauncherRepository(private val context: Context) {
             payload.prefs.copy(searchBarWidgetId = 0, searchBarWidgetProvider = "")
         }
 
-        if (!preview) applyRestore(validated, restoredPrefs, snapshotFirst)
+        val restricted = payload.restricted
+        val safeLayoutRestored = restricted.safeLayout != null
+        if (!preview) applyRestore(validated, restoredPrefs, snapshotFirst, restricted)
 
         return ImportResult(
             restored = validated.items.size,
             droppedMissingApps = missing.size,
             widgetsNeedingRebind = RestoredWidgets.needingRebind(validated) +
-                if (payload.prefs.searchBarWidgetId != 0 && restoredPrefs.searchBarWidgetId == 0) 1 else 0
+                if (payload.prefs.searchBarWidgetId != 0 && restoredPrefs.searchBarWidgetId == 0) 1 else 0,
+            lockedRestored = restricted.lockedApps?.size ?: 0,
+            safeAppsRestored = restricted.safeAllowedApps?.size ?: 0,
+            safeLayoutRestored = safeLayoutRestored,
+            hiddenRestored = restoredPrefs.hiddenApps.size
         )
     }
 
-    private suspend fun applyRestore(model: LauncherModel, restoredPrefs: LauncherPrefs, snapshotFirst: Boolean) {
+    // The backup's restricted section: locked apps, the Safe Mode allow-list
+    // and its layout. App keys are kept as they are; apps that no longer
+    // exist simply match nothing. The codes are never in a backup, so once
+    // these are in place the user sets a code to reach them.
+    private suspend fun applyRestore(
+        model: LauncherModel,
+        restoredPrefs: LauncherPrefs,
+        snapshotFirst: Boolean,
+        restricted: RestrictedBackup = RestrictedBackup()
+    ) {
         lock.withLock {
             context.supernovaStore.edit { prefs ->
                 if (snapshotFirst) snapshotBeforeReplace(prefs)
                 prefs[StoreKeys.model] = json.encodeToString(model)
                 LauncherPreferences.writeAll(prefs, restoredPrefs)
                 prefs.remove(StoreKeys.retiredFolderSortAz)
+                // Stash Safe Mode's layout so entering it later shows it.
+                // Never while Safe Mode is active here: its layout is live.
+                restricted.safeLayout?.let { layout ->
+                    if (prefs[StoreKeys.safeModelActive] != true) {
+                        prefs[StoreKeys.safeModel] = json.encodeToString(layout)
+                    }
+                }
             }
+        }
+        restricted.lockedApps?.let {
+            com.supernova.launcher.features.FeatureStore.setLockedApps(context, it)
+        }
+        restricted.safeAllowedApps?.let {
+            com.supernova.launcher.features.FeatureStore.setSafeAllowedApps(context, it)
+        }
+        restricted.safeFeedEnabled?.let {
+            com.supernova.launcher.features.FeatureStore.setSafeFeedEnabled(context, it)
         }
         ShortcutPins.repin(context, model.items)
     }

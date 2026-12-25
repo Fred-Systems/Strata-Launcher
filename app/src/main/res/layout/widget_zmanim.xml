@@ -3,9 +3,9 @@
     android:id="@+id/widget_zmanim_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_nova_widget_card"
     android:orientation="vertical"
-    android:padding="10dp">
+    android:paddingHorizontal="22dp"
+    android:paddingVertical="20dp">
 
     <TextView
         android:id="@+id/widget_zmanim_title"

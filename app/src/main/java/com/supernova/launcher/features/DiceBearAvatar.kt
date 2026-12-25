@@ -254,7 +254,11 @@ object DiceBear {
 
     private fun diskFile(context: Context, key: String): File {
         val dir = File(context.cacheDir, "dicebear").apply { mkdirs() }
-        return File(dir, key.hashCode().toString() + ".png")
+        val digest = runCatching {
+            java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }.getOrElse { key.filter { c -> c.isLetterOrDigit() } }
+        return File(dir, "$digest.png")
     }
 
     // The bitmap for a config at a size, from memory, then disk, then the

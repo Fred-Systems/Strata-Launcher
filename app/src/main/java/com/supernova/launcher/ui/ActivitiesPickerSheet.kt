@@ -62,7 +62,32 @@ class ActivitiesPickerSheet private constructor(
         val listHeight = (window - activity.dp(CHROME_DP)).coerceAtLeast(activity.dp(MIN_LIST_DP))
         binding.activitiesFrame.updateLayoutParams { height = listHeight }
         fitAboveKeyboard(listHeight)
-        binding.activitiesSearch.doAfterTextChanged { adapter.filter(it?.toString().orEmpty()) }
+        var allApps: List<ActivityApp> = emptyList()
+        // The restricted/Safe codes typed into the search field reveal what
+        // they reveal everywhere else; the list rebuilds around the new
+        // rules, and the code itself is never left in the field.
+        fun toastFor(result: RevealRules.CodeResult): String = when (result) {
+            is RevealRules.CodeResult.SafeStage ->
+                if (result.stage >= 2) "Restricted activities shown too."
+                else "Activities of all but restricted apps shown. Enter the code again for those."
+            RevealRules.CodeResult.Unlocked -> "Restricted activities shown."
+            RevealRules.CodeResult.None -> ""
+        }
+        fun reload() {
+            if (allApps.isEmpty()) return
+            adapter.submit(allApps.filter { RevealRules.allows(activity, it.packageName, hiddenPackages) })
+        }
+        binding.activitiesSearch.doAfterTextChanged { editable ->
+            val query = editable?.toString().orEmpty()
+            val reveal = RevealRules.handleCode(activity, query)
+            if (reveal is RevealRules.CodeResult.None) {
+                adapter.filter(query)
+            } else {
+                binding.activitiesSearch.setText("")
+                reload()
+                android.widget.Toast.makeText(activity, toastFor(reveal), android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
         binding.activitiesRecycler.layoutManager = LinearLayoutManager(sheet.context)
         binding.activitiesRecycler.adapter = adapter
         binding.activitiesFastScroller.attach(binding.activitiesRecycler, binding.activitiesFastScrollBubble)
@@ -77,24 +102,11 @@ class ActivitiesPickerSheet private constructor(
         sheet.show()
 
         activity.lifecycleScope.launch {
-            val apps = withContext(Dispatchers.IO) { ActivityCatalog.load(pm) }
-                .let { all ->
-                    // Strata: locked-out and hidden apps stay out of this picker too.
-                    val context = activity.applicationContext
-                    val safeLocked = com.supernova.launcher.features.FeatureStore.safeLocked(context)
-                    val allowedPkgs = if (safeLocked) {
-                        com.supernova.launcher.features.FeatureStore.safeAllowedApps(context)
-                            .mapNotNull { it.split('/').getOrNull(1) }.toSet() + context.packageName
-                    } else null
-                    val hiddenPkgs = hiddenPackages
-                    all.filter { app ->
-                        app.packageName == context.packageName ||
-                            (app.packageName !in hiddenPkgs && (allowedPkgs == null || app.packageName in allowedPkgs))
-                    }
-                }
+            val loaded = withContext(Dispatchers.IO) { ActivityCatalog.load(pm) }
+            allApps = loaded
             if (!sheet.isShowing) return@launch
             binding.activitiesProgress.visibility = View.GONE
-            adapter.submit(apps)
+            reload()
         }
     }
 

@@ -69,6 +69,52 @@ class PageRemovalTest {
         assertNull(PageRemoval.removed(model, 5))
     }
 
+    // The empty-page path (withoutPage): shown count, not raw pageCount.
+    @Test
+    fun anEmptyTrailingPageGoesByTheCounter() {
+        val trailing = model.copy(pageCount = 4, items = model.items.filter { it.page < 3 })
+        val after = PageRemoval.withoutPage(trailing, 3)!!
+        assertEquals(3, after.pageCount)
+        assertEquals(2, after.defaultPage)
+    }
+
+    @Test
+    fun anEmptyGapPastPageCountGoesToo() {
+        // pageCount says 2, but an item on page 4 shows 5 pages with gaps at
+        // 2 and 3 — the pager offers them, so they must delete.
+        val gapped = LauncherModel(
+            items = listOf(item("a", 0), item("z", 4)),
+            pageCount = 2,
+            defaultPage = 0
+        )
+        val after = PageRemoval.withoutPage(gapped, 2)!!
+        assertEquals(2, after.pageCount)
+        assertEquals(3, after.pageOf("z"))
+        // And the last shown page (now the item's) cannot go empty.
+        assertNull(PageRemoval.withoutPage(after, 3))
+    }
+
+    @Test
+    fun withoutPageRefusesOccupiedOnlyAndOutOfRange() {
+        assertNull(PageRemoval.withoutPage(model, 1))
+        assertNull(PageRemoval.withoutPage(model, 5))
+        val onePage = LauncherModel(items = listOf(item("a", 0)), pageCount = 1)
+        assertNull(PageRemoval.withoutPage(onePage, 0))
+    }
+
+    @Test
+    fun withoutPageShiftsLaterPagesAndDefault() {
+        val sparse = LauncherModel(
+            items = listOf(item("a", 0), item("c", 2)),
+            pageCount = 3,
+            defaultPage = 2
+        )
+        val after = PageRemoval.withoutPage(sparse, 1)!!
+        assertEquals(2, after.pageCount)
+        assertEquals(1, after.pageOf("c"))
+        assertEquals(1, after.defaultPage)
+    }
+
     @Test
     fun itemsBackAlreadyAreNotDoubled() {
         val (after, removed) = PageRemoval.removed(model, 0)!!

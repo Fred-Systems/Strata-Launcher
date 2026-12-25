@@ -15,6 +15,31 @@ object PageRemoval {
         (model.items.filter { it.container == ContainerType.WORKSPACE }.maxOfOrNull { it.page } ?: -1) + 1
     )
 
+    // An empty page gone: the pages after it move down, and the shown count
+    // drops by one whether the page was inside pageCount (the counter
+    // follows) or a gap past it (the later items closing over it is what
+    // drops the shown count). Null when it is the only page, out of range,
+    // or the page holds something — the caller checks occupancy on the
+    // stored model, never on the filtered display one.
+    fun withoutPage(model: LauncherModel, page: Int): LauncherModel? {
+        val shown = shownPages(model)
+        val occupied = model.items.any { it.container == ContainerType.WORKSPACE && it.page == page }
+        val removable = shown > 1 && page in 0 until shown && !occupied
+        return if (!removable) {
+            null
+        } else {
+            val newPageCount = if (page < model.pageCount) model.pageCount - 1 else model.pageCount
+            val shiftedDefault = if (model.defaultPage > page) model.defaultPage - 1 else model.defaultPage
+            model.copy(
+                pageCount = newPageCount,
+                defaultPage = shiftedDefault.coerceIn(0, (shown - 2).coerceAtLeast(0)),
+                items = model.items.map {
+                    if (it.container == ContainerType.WORKSPACE && it.page > page) it.copy(page = it.page - 1) else it
+                }
+            )
+        }
+    }
+
     // The page goes, and everything on it: the folders' apps with their
     // folders. The pages after it move down. Null when it is the only page
     // or not a page at all.

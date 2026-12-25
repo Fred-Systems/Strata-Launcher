@@ -3,10 +3,10 @@
     android:id="@+id/widget_statusbar_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_nova_widget_card"
     android:gravity="center"
     android:orientation="horizontal"
-    android:padding="8dp">
+    android:paddingHorizontal="20dp"
+    android:paddingVertical="18dp">
 
     <TextView
         android:id="@+id/widget_statusbar_clock"

@@ -141,7 +141,7 @@ object SettingsCatalogue {
         val openAiImages: () -> Unit = {},
         val openUsageStats: () -> Unit = {},
         val openUpdates: () -> Unit = {},
-        val applyExportedPreset: () -> Unit = {},
+        val openPresets: () -> Unit = {},
         val onSmsSearchEnabled: () -> Unit = {},
         val editAiFeedTopic: () -> Unit = {},
         val openLockedApps: () -> Unit = {},
@@ -2233,6 +2233,17 @@ object SettingsCatalogue {
             )
         ),
         SettingsSection(
+            R.string.settings_section_presets,
+            listOf(
+                SettingItem.Row(
+                    R.string.presets_browse,
+                    subtitle = { context.getString(R.string.presets_browse_summary) },
+                    onClick = actions.openPresets,
+                    look = SettingItem.RowLook(R.drawable.ic_feat_preset)
+                )
+            )
+        ),
+        SettingsSection(
             R.string.about,
             listOf(
                 SettingItem.Row(
@@ -2478,9 +2489,16 @@ object SettingsCatalogue {
                     subtitle = R.string.nova_agent_panel_summary
                 ),
                 SettingItem.Toggle(
+                    R.string.nova_agent_thinking,
+                    get = { com.supernova.launcher.features.FeatureStore.agentThinkingEnabled(context) },
+                    set = { com.supernova.launcher.features.FeatureStore.setAgentThinkingEnabled(context, it) },
+                    subtitle = R.string.nova_agent_thinking_summary
+                ),
+                SettingItem.Toggle(
                     R.string.nova_habit_dock,
                     get = { it.habitDock },
-                    set = { viewModel.set(Pref.habitDock, it) },
+                    set = { viewModel.setHabitDock(it) },
+                    subtitle = R.string.nova_habit_dock_summary
                 ),
                 SettingItem.Row(
                     R.string.nova_usage_title,
@@ -2546,12 +2564,7 @@ object SettingsCatalogue {
                     onClick = actions.openUpdates,
                     look = SettingItem.RowLook(R.drawable.ic_feat_updates)
                 ),
-                SettingItem.Row(
-                    R.string.nova_preset_title,
-                    subtitle = { context.getString(R.string.nova_preset_summary) },
-                    onClick = actions.applyExportedPreset,
-                    look = SettingItem.RowLook(R.drawable.ic_feat_preset)
-                ),
+
                 SettingItem.Toggle(
                     R.string.nova_locked_visible,
                     get = { it.lockedAppsVisible },

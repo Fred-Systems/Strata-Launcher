@@ -19,6 +19,7 @@ import java.util.UUID
 // Keyboard shortcuts: a physical key (or two together) doing a launcher
 // action — single tap, double tap, triple tap, hold, or a chord. Run by the
 // accessibility service; needs it switched on.
+@Suppress("TooManyFunctions")
 class KeyShortcutsActivity : AppCompatActivity() {
 
     private lateinit var column: LinearLayout
@@ -70,13 +71,20 @@ class KeyShortcutsActivity : AppCompatActivity() {
 
     private fun refresh() {
         column.removeAllViews()
-        val bindings = FeatureStore.keyBindings(this)
+        // The launcher's own settings shortcut is never offered or shown
+        // while Safe Mode is on (or Settings is locked behind the
+        // restricted code); it comes back with them.
+        val settingsHidden = FeatureStore.safeLocked(this) ||
+            FeatureStore.settingsLockedUnderCode(this)
+        val bindings = FeatureStore.keyBindings(this).filterNot {
+            settingsHidden && it.action == "OPEN_SETTINGS"
+        }
         if (bindings.isEmpty()) {
             column.addView(NovaUi.body(this, "No shortcuts yet. Add one below."))
             return
         }
         bindings.forEach { binding ->
-            val label = keyActions.firstOrNull { it.first == binding.action }?.second ?: binding.action
+            val label = labelFor(binding.action)
             val pkg = binding.payload.substringBefore('/')
             val cls = KeyShortcutEngine.expandClass(pkg, binding.payload.substringAfter('/', ""))
             val appLabel = if (binding.action == "LAUNCH_APP") {
@@ -123,6 +131,9 @@ class KeyShortcutsActivity : AppCompatActivity() {
             column.addView(card)
         }
     }
+
+    private fun labelFor(action: String): String =
+        keyActions.firstOrNull { it.first == action }?.second ?: action
 
     // -- Adding ------------------------------------------------------------------
 
@@ -242,8 +253,10 @@ class KeyShortcutsActivity : AppCompatActivity() {
     }
 
     private fun chooseAction() {
-        NovaUi.menu(this, "What should it do?", keyActions.map { it.second }) { which ->
-            val (action, _) = keyActions[which]
+        val settingsHidden = FeatureStore.safeLocked(this) || FeatureStore.settingsLockedUnderCode(this)
+        val offer = keyActions.filterNot { settingsHidden && it.first == "OPEN_SETTINGS" }
+        NovaUi.menu(this, "What should it do?", offer.map { it.second }) { which ->
+            val (action, _) = offer[which]
             if (action == "LAUNCH_APP") {
                 chooseApp(action)
             } else {

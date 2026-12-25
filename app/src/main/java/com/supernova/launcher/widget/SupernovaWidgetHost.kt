@@ -7,7 +7,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentSender
+import android.graphics.Canvas
 import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Color
 import android.os.Bundle
 import android.text.TextUtils
 import android.view.MotionEvent
@@ -218,6 +222,47 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         } else {
             super.setOutlineProvider(ViewOutlineProvider.BACKGROUND)
             super.setClipToOutline(false)
+        }
+    }
+
+    // The plate the launcher drew behind the widget's own content, set by
+    // the widget controller: the widget's rounded card in its own colors,
+    // anti-aliased by the canvas itself. Empty (draw=false) for third-party
+    // widgets and while no radius is in effect.
+    private var plate = com.supernova.launcher.features.WidgetPlates.NONE
+
+    fun setPlate(spec: com.supernova.launcher.features.WidgetPlates.Plate) {
+        if (plate == spec) return
+        plate = spec
+        invalidate()
+    }
+
+    private val plateFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val plateStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        if (plate.draw && !squareCorners && !cardInset.inUse) drawPlate(canvas)
+        super.dispatchDraw(canvas)
+    }
+
+    @Suppress("MagicNumber")
+    private fun drawPlate(canvas: Canvas) {
+        val spec = plate
+        val radius = cornerRadiusPx.coerceAtMost(minOf(width, height) / 2f)
+        val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
+        plateFill.color = spec.fill
+        plateFill.alpha = (Color.alpha(spec.fill) * spec.alpha).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(rect, radius, radius, plateFill)
+        if (spec.stroke != 0) {
+            val stroke = (resources.displayMetrics.density * 1.0f).coerceAtLeast(1f)
+            plateStroke.strokeWidth = stroke
+            plateStroke.color = spec.stroke
+            plateStroke.alpha = (Color.alpha(spec.stroke) * spec.alpha).toInt().coerceIn(0, 255)
+            val inset = stroke / 2f
+            canvas.drawRoundRect(
+                RectF(inset, inset, width - inset, height - inset),
+                (radius - inset).coerceAtLeast(0f), (radius - inset).coerceAtLeast(0f), plateStroke
+            )
         }
     }
 

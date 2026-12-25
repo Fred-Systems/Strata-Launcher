@@ -65,7 +65,7 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun setDrawerOnlyAllTab(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("drawer_only_all_tab", on).apply()
     fun drawerSlideFade(context: Context): Boolean =
-        prefs(context).getBoolean("drawer_slide_fade", false)
+        prefs(context).getBoolean("drawer_slide_fade", true)
     fun setDrawerSlideFade(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("drawer_slide_fade", on).apply()
     fun dockBgRadiusBottom(context: Context): Int =
@@ -253,8 +253,16 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun providerId(context: Context): String = prefs(context).getString("ai_provider", "POLLINATIONS") ?: "POLLINATIONS"
     fun setProviderId(context: Context, id: String) = prefs(context).edit().putString("ai_provider", id).apply()
 
-    fun model(context: Context): String = prefs(context).getString("ai_model", "").orEmpty()
-    fun setModel(context: Context, model: String) = prefs(context).edit().putString("ai_model", model.trim()).apply()
+    // The chosen model is kept per provider, falling back to the legacy
+    // global key so existing picks keep working; switching providers no
+    // longer leaks one provider's model into another.
+    fun model(context: Context): String {
+        val provider = providerId(context)
+        return prefs(context).getString("ai_model_$provider", null)
+            ?: prefs(context).getString("ai_model", "").orEmpty()
+    }
+    fun setModel(context: Context, model: String) =
+        prefs(context).edit().putString("ai_model_${providerId(context)}", model.trim()).apply()
 
     fun customBaseUrl(context: Context): String = prefs(context).getString("ai_custom_base", "").orEmpty()
     fun setCustomBaseUrl(context: Context, url: String) = prefs(context).edit().putString("ai_custom_base", url.trim()).apply()
@@ -540,6 +548,17 @@ If you change this file, tell the user. It's your soul, and they should know."""
     // the global widget corner setting, 0 is square.
     fun widgetCornerOverride(context: Context, widgetId: Int): Int =
         prefs(context).getInt("widget_corner_$widgetId", -1)
+
+    // Per-widget background color (ARGB), -1 / absent = the default plate.
+    fun widgetBgColor(context: Context, widgetId: Int): Int? {
+        val stored = prefs(context).getInt("widget_bg_color_$widgetId", -1)
+        return if (stored == -1) null else stored
+    }
+    fun setWidgetBgColor(context: Context, widgetId: Int, color: Int?) {
+        val edit = prefs(context).edit()
+        if (color == null) edit.remove("widget_bg_color_$widgetId") else edit.putInt("widget_bg_color_$widgetId", color)
+        edit.apply()
+    }
     fun setWidgetCornerOverride(context: Context, widgetId: Int, radiusDp: Int) =
         prefs(context).edit().putInt("widget_corner_$widgetId", radiusDp).apply()
 
@@ -635,6 +654,14 @@ If you change this file, tell the user. It's your soul, and they should know."""
         prefs(context).getBoolean("long_press_settings_chip", true)
     fun setLongPressSettingsChip(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("long_press_settings_chip", on).apply()
+
+    // Agent Transparency: the Thinking timeline. On by default; turning it
+    // off hides the Thinking buttons everywhere. The agent itself is never
+    // affected, and no extra model calls are made either way.
+    fun agentThinkingEnabled(context: Context): Boolean =
+        prefs(context).getBoolean("agent_thinking_enabled", true)
+    fun setAgentThinkingEnabled(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("agent_thinking_enabled", on).apply()
     fun liveWeatherEffects(context: Context): Boolean =
         prefs(context).getBoolean("live_weather_effects", true)
     fun setLiveWeatherEffects(context: Context, on: Boolean) =
@@ -920,6 +947,28 @@ If you change this file, tell the user. It's your soul, and they should know."""
     }.getOrDefault(false)
 
     fun clearDrawerWallpaper(context: Context) { drawerWallpaperFile(context).delete() }
+
+    // Strata's own built-in apps, which always belong in Safe Mode: the
+    // safe camera, gallery and files, notes, and the phone-settings area.
+    // Keyed with this profile's real serial, not a hard-coded 0 — on a
+    // non-owner profile the "0/..." keys never matched a real app, which is
+    // why the built-ins sometimes refused to add in Safe Mode.
+    fun safeBuiltinKeys(context: Context): Set<String> {
+        val serial = runCatching {
+            context.getSystemService(android.os.UserManager::class.java)
+                ?.getSerialNumberForUser(android.os.Process.myUserHandle())
+        }.getOrNull() ?: 0L
+        val pkg = context.packageName
+        return SAFE_BUILTIN_ALIASES.map { "$serial/$pkg/com.supernova.launcher.features.$it" }.toSet()
+    }
+
+    private val SAFE_BUILTIN_ALIASES = listOf(
+        "SafeCameraAlias",
+        "SafeGalleryAlias",
+        "SafeFilesAlias",
+        "NotesAlias",
+        "PhoneSettingsAlias"
+    )
 
     fun safeAllowedApps(context: Context): Set<String> = prefs(context).getStringSet("safe_allowed", emptySet()).orEmpty()
     fun setSafeAllowedApps(context: Context, apps: Set<String>) =
@@ -1483,25 +1532,12 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun habitLog(context: Context): List<String> =
         prefs(context).getString("habit_log", "").orEmpty().split("\n").filter { it.isNotBlank() }
 
-    // Apps predicted for right now: same hour scores most, same weekday next.
-    fun predictedApps(context: Context, limit: Int = 4): List<String> {
-        val now = java.util.Calendar.getInstance()
-        val hour = now.get(java.util.Calendar.HOUR_OF_DAY)
-        val dow = now.get(java.util.Calendar.DAY_OF_WEEK)
-        val scores = HashMap<String, Int>()
-        habitLog(context).forEach { entry ->
-            val parts = entry.split("|")
-            if (parts.size < 3) return@forEach
-            val key = parts[0]
-            val h = parts[1].toIntOrNull() ?: return@forEach
-            val d = parts[2].toIntOrNull() ?: return@forEach
-            val hourGap = kotlin.math.abs(h - hour).let { minOf(it, 24 - it) }
-            var score = 0
-            if (hourGap == 0) score += 4 else if (hourGap == 1) score += 2 else if (hourGap <= 3) score += 1
-            if (d == dow) score += 2
-            if (score > 0) scores[key] = (scores[key] ?: 0) + score
-        }
-        return scores.entries.sortedByDescending { it.value }.take(limit).map { it.key }
+    // The dock as it was before the smart dock rewrote it, as JSON of
+    // (id, page, rank) triples. Null until the smart dock first applies.
+    fun habitDockSnapshot(context: Context): String? = prefs(context).getString("habit_dock_snapshot", null)
+    fun setHabitDockSnapshot(context: Context, snapshot: String?) {
+        if (snapshot == null) prefs(context).edit().remove("habit_dock_snapshot").apply()
+        else prefs(context).edit().putString("habit_dock_snapshot", snapshot).apply()
     }
 
     // -- Wallpaper options -----------------------------------------------------
