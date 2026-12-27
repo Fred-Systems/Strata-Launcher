@@ -269,12 +269,22 @@ class SafeModeActivity : AppCompatActivity() {
     // Needs Usage Access to remember the list; the accessibility service
     // swipes the thumbnails away.
     private fun renderRecentsToggle(root: LinearLayout) {
+        val restoreRecents = CheckBox(this).apply {
+            text = "Bring recents back when leaving Safe Mode"
+            isChecked = FeatureStore.safeRestoreRecents(this@SafeModeActivity)
+            isEnabled = FeatureStore.safeClearRecents(this@SafeModeActivity)
+            setTextColor(NovaUi.primaryText(this@SafeModeActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setSafeRestoreRecents(this@SafeModeActivity, checked)
+            }
+        }
         val clearRecents = CheckBox(this).apply {
             text = "Clear recents when entering Safe Mode"
             isChecked = FeatureStore.safeClearRecents(this@SafeModeActivity)
             setTextColor(NovaUi.primaryText(this@SafeModeActivity))
             setOnCheckedChangeListener { _, checked ->
                 FeatureStore.setSafeClearRecents(this@SafeModeActivity, checked)
+                restoreRecents.isEnabled = checked
                 if (checked && !SafeRecents.hasUsageAccess(this@SafeModeActivity)) {
                     explainRecentsPermission()
                 }
@@ -285,6 +295,7 @@ class SafeModeActivity : AppCompatActivity() {
             "Recents are emptied while Safe Mode is locked. When you leave, the apps that were " +
                 "recent come back (opened fresh — a closed app's place inside it is not kept).", 13f,
             NovaUi.primaryText(this@SafeModeActivity)))
+        root.addView(restoreRecents)
     }
 
     // Where Safe Mode's search bar shows: home screen, drawer, or both.

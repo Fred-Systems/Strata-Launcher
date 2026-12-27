@@ -322,8 +322,20 @@ object LauncherAgent {
         // or a DiceBear-flavoured description) becomes the saved DiceBear
         // avatar; the preview card in chat is how the user confirms in
         // chat mode, the agent saves directly as its other actions do.
+        // DiceBear by default (AI settings): unless the request explicitly
+        // names a built-in drawn style, a described avatar becomes DiceBear
+        // adjusted from the current design. With the default off, only
+        // DiceBear-flavoured asks (keywords/style names) go that way.
+        val explicitBuiltin = BUILTIN_AVATAR_RULES.any { (words, _) -> words.any { it in wanted } }
+        val diceByDefault = if (FeatureStore.avatarDicebearDefault(context) && !explicitBuiltin) {
+            val base = FeatureStore.diceBearDraft(context) ?: FeatureStore.diceBearConfig(context)
+            DiceBear.fromDescription(wanted, base = base)
+        } else {
+            null
+        }
         val diceConfig = diceBearFromArg(arg)
             ?: diceBearFromKeywords(context, wanted)
+            ?: diceByDefault
         // A described custom avatar (species/colours/glasses) is built as
         // one, in the background, same as asking in chat.
         val built = if (diceConfig == null) {

@@ -104,6 +104,12 @@ If you change this file, tell the user. It's your soul, and they should know."""
 
     fun setDiceBearAvatar(context: Context, config: DiceBearConfig) {
         prefs(context).edit().putString("ai_avatar_dicebear", config.toJson().toString()).apply()
+        // A saved CUSTOM builder avatar outranks DiceBear in applyCurrent,
+        // which made "use" on a DiceBear card save forever without ever
+        // showing. Saving a DiceBear face supersedes CUSTOM.
+        if (avatarStyle(context).equals("CUSTOM", true)) {
+            setAvatarStyle(context, "ORB")
+        }
     }
 
     fun clearDiceBearAvatar(context: Context) {
@@ -131,6 +137,14 @@ If you change this file, tell the user. It's your soul, and they should know."""
         setDiceBearAvatar(context, config)
         return config
     }
+
+    // Avatar changes default to DiceBear (on): asking the assistant or the
+    // agent for a new face designs DiceBear unless the request names a
+    // built-in style. Turning it off restores the built-in-first behaviour.
+    fun avatarDicebearDefault(context: Context): Boolean =
+        prefs(context).getBoolean("ai_avatar_dicebear_default", true)
+    fun setAvatarDicebearDefault(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("ai_avatar_dicebear_default", on).apply()
 
     // Avatar visibility (AI settings, on by default): hidden removes the
     // avatar from the header and message rows without touching the chat.
@@ -1021,6 +1035,13 @@ If you change this file, tell the user. It's your soul, and they should know."""
         prefs(context).getBoolean("safe_clear_recents", false)
     fun setSafeClearRecents(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("safe_clear_recents", on).apply()
+
+    // Bring the cleared recents back on leaving Safe Mode (relaunched
+    // fresh). Off: they stay gone.
+    fun safeRestoreRecents(context: Context): Boolean =
+        prefs(context).getBoolean("safe_restore_recents", true)
+    fun setSafeRestoreRecents(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("safe_restore_recents", on).apply()
 
     fun safeRecentsSnapshot(context: Context): List<String> =
         prefs(context).getString("safe_recents_snapshot", "").orEmpty()

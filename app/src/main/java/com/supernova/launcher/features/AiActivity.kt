@@ -828,11 +828,13 @@ class AiActivity : AppCompatActivity() {
                 content.addView(NovaUi.body(this,
                     FeatureStore.aiName(this).ifBlank { "Strata" }, 12f, NovaUi.primaryText(this)))
                 row.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                // A DiceBear design in this reply (AVATAR_JSON line): the
-                // line itself is not read aloud; its preview card is.
-                val avatarConfig = avatarConfigFromText(msg.text)
+                // DiceBear designs in this reply (AVATAR_JSON lines, one per
+                // option asked for): the lines are not read aloud; their
+                // preview cards are.
+                val avatarConfigs = avatarConfigsFromText(msg.text)
                 addFormattedMessage(content, stripAvatarMarker(msg.text), widthFraction = 0.78f, onLongPress = hold)
-                addAvatarCard(content, avatarConfig)
+                avatarConfigs.forEach { config -> addAvatarCard(content, config) }
+                chartConfigsFromText(msg.text).forEach { chart -> addChartCard(content, chart) }
                 content.addView(NovaUi.body(this, timeLabel(msg.ts), 10f).apply {
                     setPadding(NovaUi.dp(this@AiActivity, 4), NovaUi.dp(this@AiActivity, 2), 0, 0)
                 })
@@ -1673,6 +1675,38 @@ class AiActivity : AppCompatActivity() {
             if (looksLikeTask(text)) InputMode.AGENT else InputMode.CHAT
         } else inputMode
         if (mode == InputMode.AGENT) { runAgent(text); return }
+        // Live questions (a stock/crypto price, the news) are answered from
+        // the fetched numbers themselves, chart included — no model call.
+        if (LiveLookup.looksLive(text)) {
+            setThinking(true)
+            if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
+            lifecycleScope.launch(Dispatchers.IO) {
+                AgentActivityLog.beginChat(applicationContext, text)
+                val live = LiveLookup.lookup(text)
+                withContext(Dispatchers.Main) {
+                    setThinking(false)
+                    if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+                    if (live != null) {
+                        appendUser(text)
+                        AgentActivityLog.finishChat(live.answer)
+                        val stored = live.chart?.let { chart ->
+                            live.answer + "\nCHART_JSON: " + chart.toJson().toString()
+                        } ?: live.answer
+                        appendAssistant(stored)
+                        refreshMessages()
+                        avatarResponded(live.answer)
+                    } else {
+                        AgentActivityLog.finishChat("I could not answer that. Live lookup failed.")
+                        sendChatNormal(text)
+                    }
+                }
+            }
+            return
+        }
+        sendChatNormal(text)
+    }
+
+    private fun sendChatNormal(text: String) {
         val temp = tempChat
         if (temp != null) {
             val updated = temp.copy(messages = temp.messages + FeatureStore.ChatMsg("user", text))
@@ -2461,20 +2495,53 @@ class AiActivity : AppCompatActivity() {
 
     // The DiceBear design carried in an assistant reply (its AVATAR_JSON
     // line), or null when the reply carries none.
-    private fun avatarConfigFromText(text: String): DiceBearConfig? {
-        val match = AVATAR_JSON_REGEX.find(text) ?: return null
-        return runCatching {
-            DiceBearConfig.fromJson(JSONObject(match.groupValues[1]))
-        }.getOrNull()
-    }
+    // Every DiceBear design in this reply, in order (the model may offer
+    // several when asked for options), capped so a chatty reply can't
+    // flood the column with cards.
+    private fun avatarConfigsFromText(text: String): List<DiceBearConfig> =
+        AVATAR_JSON_REGEX.findAll(text)
+            .mapNotNull { match ->
+                runCatching { DiceBearConfig.fromJson(JSONObject(match.groupValues[1])) }.getOrNull()
+            }
+            .take(MAX_AVATAR_CARDS)
+            .toList()
 
-    // The reply as it should read: the AVATAR_JSON line is machinery, not
-    // prose, so it comes out (the preview card shows the design instead).
+    // The reply as it should read: the AVATAR_JSON/CHART_JSON lines are
+    // machinery, not prose, so they come out (their cards show instead).
     private fun stripAvatarMarker(text: String): String =
         text.lineSequence()
-            .filter { !it.contains(AVATAR_JSON_MARKER) }
+            .filter { !it.contains(AVATAR_JSON_MARKER) && !it.startsWith(CHART_JSON_MARKER) }
             .joinToString("\n")
             .trim()
+
+    private fun chartConfigsFromText(text: String): List<LiveLookup.ChartData> =
+        CHART_JSON_REGEX.findAll(text)
+            .mapNotNull { match ->
+                runCatching { LiveLookup.ChartData.fromJson(JSONObject(match.groupValues[1])) }.getOrNull()
+            }
+            .toList()
+
+    // A live price chart under its reply: drag across it to inspect any day.
+    @Suppress("MagicNumber")
+    private fun addChartCard(content: LinearLayout, chart: LiveLookup.ChartData) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            NovaUi.cardBackground(this@AiActivity, this)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+            setPadding(
+                NovaUi.dp(this@AiActivity, 10), NovaUi.dp(this@AiActivity, 8),
+                NovaUi.dp(this@AiActivity, 10), NovaUi.dp(this@AiActivity, 8)
+            )
+        }
+        card.addView(NovaUi.body(this, chart.label, 13f, NovaUi.primaryText(this)))
+        val view = StockChartView(this).apply { data = chart }
+        card.addView(view, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 150)
+        ))
+        content.addView(card)
+    }
 
     // The designed avatar, as a card under the reply: its face, and Save /
     // Discard while it is not the worn one. Saving wears it everywhere at
@@ -2697,6 +2764,7 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("LongMethod")
     private fun showAiSettings() {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         column.addView(NovaUi.body(this,
@@ -2751,6 +2819,18 @@ class AiActivity : AppCompatActivity() {
         column.addView(NovaUi.body(this,
             "My face in the header and beside my messages. Hide it and the chat is " +
                 "text-only; the avatar itself is unchanged.", 13f))
+        val diceDefault = CheckBox(this).apply {
+            text = "DiceBear by default for avatar changes"
+            isChecked = FeatureStore.avatarDicebearDefault(this@AiActivity)
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setAvatarDicebearDefault(this@AiActivity, checked)
+            }
+        }
+        column.addView(diceDefault)
+        column.addView(NovaUi.body(this,
+            "On: when you ask me (in chat or through the agent) for a new face, I design a " +
+                "DiceBear unless you name a built-in style. Off: built-in drawn styles come first.", 13f))
         dialog("AI settings", column)
     }
 
@@ -3330,9 +3410,15 @@ class AiActivity : AppCompatActivity() {
         private const val AVATAR_JSON_MARKER = "AVATAR_JSON:"
         private val AVATAR_JSON_REGEX = Regex("""AVATAR_JSON:\s*(\{.*\})""")
 
+        // The marker line a live price chart rides on in a chat reply.
+        private const val CHART_JSON_MARKER = "CHART_JSON:"
+        private val CHART_JSON_REGEX = Regex("""CHART_JSON:\s*(\{.*\})""")
+
         // How long the avatar stays in its responding state after an answer
         // lands before settling back to idle.
         private const val RESPONDING_HOLD_MS = 1200L
+        // Most avatar preview cards one reply may offer.
+        private const val MAX_AVATAR_CARDS = 4
         // The DiceBear suggestion grid: how many faces per batch/row, and
         // the render size a thumbnail is fetched at.
         private const val DICE_BATCH_COUNT = 12

@@ -17,9 +17,12 @@ import java.util.Locale
 // answers in chat (in the app scope, so leaving the chat does not cancel it;
 // a reply that lands while the user is elsewhere arrives as a notification),
 // and quietly learns durable facts in personalized mode.
+@Suppress("TooManyFunctions")
 object AiEngine {
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private const val MAX_AVATAR_OPTIONS = 4
 
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -51,7 +54,7 @@ object AiEngine {
             """
             You can also act on the phone for the user when they ask (open apps, tap, type, call, message, search the web, take a screenshot). Those requests are handled by your agent mode, not by describing steps in chat.
             When a picture from the web would help (a place, product, animal, chart, news photo), embed it inline with markdown using a DIRECT image URL you are confident exists, like ![short alt text](https://example.com/photo.jpg). The app downloads and shows it. Use direct .jpg/.png/.webp URLs, not page links or search-result links, and do not invent URLs you are unsure of — a wrong link shows nothing. Normally one or two embedded pictures per reply is plenty, but when the user asks for several pictures at once (for example "show me 5 photos of..."), embed that many separate pictures — one markdown image per picture with a different direct URL each time, up to six. Put each picture on its own line so they show one after another.
-            Your avatar: your face is a DiceBear avatar you can redesign when the user asks. When the user wants a new avatar, a different style, or a tweak to the current one (background colour, eyes, another style...), reply briefly and put ONE line by itself in the reply: AVATAR_JSON: {"style":"<style>","seed":"<short word>","options":{...}} choosing the DiceBear style that best fits the words (adventurer, big-smile, bottts, dylan, fun-emoji, lorelei, micah, miniavs, notionists, open-peeps, personas, pixel-art, avataaars, thumbs) and only options that style supports (backgroundColor as hex without #, eyes, hair, hairColor, skinColor, glasses, radius). The app shows the result as a preview card the user can save. On a follow-up tweak, reuse the style and seed from the earlier AVATAR_JSON line in this conversation and change only what was asked.
+            Your avatar: your face is a DiceBear avatar you can redesign when the user asks. When the user wants a new avatar, a different style, or a tweak to the current one (background colour, eyes, another style...), reply briefly and put ONE line by itself in the reply: AVATAR_JSON: {"style":"<style>","seed":"<short word>","options":{...}} choosing the DiceBear style that best fits the words (adventurer, big-smile, bottts, dylan, fun-emoji, lorelei, micah, miniavs, notionists, open-peeps, personas, pixel-art, avataaars, thumbs) and only options that style supports (backgroundColor as hex without #, eyes, hair, hairColor, skinColor, glasses, radius). The app shows the result as a preview card the user can save. On a follow-up tweak, reuse the style and seed from the earlier AVATAR_JSON line in this conversation and change only what was asked. If the user asks for several options or choices, put one AVATAR_JSON line per option (up to four), each a genuinely different design, and say there are several below.
             Never use emojis. Write plain, warm, capable replies. Keep answers as short as the question allows.
             """.trimIndent()
         )
@@ -105,16 +108,30 @@ object AiEngine {
         // with its AVATAR_JSON line so the chat shows a preview card to
         // save (follow-ups adjust from the remembered draft).
         if (saveMemory && lower.contains("avatar")) {
-            FeatureStore.buildAvatarFromText(context, trimmed)?.let { built ->
-                return Result.success(built)
-            }
+            // DiceBear is the default (AI settings): a described face becomes
+            // DiceBear unless a drawn species is described in detail and the
+            // default is off. Asked for several, offer several cards.
+            val count = avatarOptionCount(lower)
             val base = FeatureStore.diceBearDraft(context) ?: FeatureStore.diceBearConfig(context)
-            val config = DiceBear.fromDescription(trimmed, base = base)
-            FeatureStore.setDiceBearDraft(context, config)
-            return Result.success(
-                "Here's a DiceBear me — a ${config.style} with seed \"${config.seed}\". " +
+            val configs = if (FeatureStore.avatarDicebearDefault(context)) {
+                diceOptions(trimmed, base, count)
+            } else {
+                FeatureStore.buildAvatarFromText(context, trimmed)?.let { built ->
+                    return Result.success(built)
+                }
+                diceOptions(trimmed, base, count)
+            }
+            FeatureStore.setDiceBearDraft(context, configs.first())
+            val intro = if (configs.size > 1) {
+                "Here are ${configs.size} DiceBear mes to choose from. " +
+                    "Save the one you like below, or ask for changes."
+            } else {
+                "Here's a DiceBear me — a ${configs.first().style} with seed \"${configs.first().seed}\". " +
                     "Save it below, ask for changes (\"make the background blue\", \"different eyes\"), " +
-                    "or discard it.\nAVATAR_JSON: ${config.toJson()}"
+                    "or discard it."
+            }
+            return Result.success(
+                intro + configs.joinToString("") { "\nAVATAR_JSON: ${it.toJson()}" }
             )
         }
         if (lower == "what do you remember" || lower == "show my memory" || lower == "your memory") {
@@ -211,6 +228,33 @@ object AiEngine {
     // text without touching any chat.
     suspend fun askOnce(context: Context, prompt: String, useMemory: Boolean = true): Result<String> =
         reply(context, emptyList(), prompt, useMemory, saveMemory = false)
+
+    // How many avatar options the user asked for ("give me a few options",
+    // "3 avatars", "both"): one by default, capped at four cards.
+    private fun avatarOptionCount(lower: String): Int {
+        val digit = Regex("([2-9])\\s*(avatar|option|choice|design|face)").find(lower)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return when {
+            digit != null -> digit.coerceAtMost(MAX_AVATAR_OPTIONS)
+            "both" in lower -> 2
+            "several" in lower || "multiple" in lower || "a few" in lower ||
+                "options" in lower || "choices" in lower -> 3
+            else -> 1
+        }
+    }
+
+    private fun diceOptions(text: String, base: DiceBearConfig?, count: Int): List<DiceBearConfig> {
+        val first = DiceBear.fromDescription(text, base = base)
+        if (count <= 1) return listOf(first)
+        val styles = DiceBear.SUGGESTION_STYLES
+        val startIndex = styles.indexOf(first.style).coerceAtLeast(0)
+        val options = mutableListOf(first)
+        for (i in 1 until count) {
+            val variant = DiceBear.fromDescription(text, seed = "${first.seed}$i", base = first)
+            options += variant.copy(style = styles[(startIndex + i) % styles.size])
+        }
+        return options
+    }
 
     fun parsePost(raw: String, fallbackTitle: String): Pair<String, String> {
         // Feed generation asks for TITLE:/BODY: markers; tolerate their loss.

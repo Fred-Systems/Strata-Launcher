@@ -26,6 +26,10 @@ object SafeRecents {
     private const val RELAUNCH_PAUSE_MS = 180L
     private const val SWIPE_OFF_FRACTION = 0.1f
     private const val SWIPE_DURATION_MS = 300L
+    private const val CENTER_FRACTION = 0.5f
+    // Bounds-free rounds in a row before giving up: recents screens that
+    // expose no clickable cards still dismiss from the centre.
+    private const val EMPTY_STREAK_LIMIT = 3
 
     fun hasUsageAccess(context: Context): Boolean {
         val ops = context.getSystemService(AppOpsManager::class.java) ?: return false
@@ -99,17 +103,27 @@ object SafeRecents {
         val metrics = context.resources.displayMetrics
         if (!SupernovaAccessibilityService.showRecents()) return
         delay(OPEN_WAIT_MS)
+        // Swipe the top card away, then the nextunder it, whether or not
+        // the task nodes report usable bounds: node centres when we have
+        // them, screen-centre points when we don't (some recents screens
+        // expose no clickable cards at all).
+        var emptyStreak = 0
         repeat(MAX_CLEAR_ROUNDS) {
             val bounds = SupernovaAccessibilityService.recentsTaskBounds()
-            val first = bounds.firstOrNull() ?: return@repeat
-            val cx = first.exactCenterX()
-            val cy = first.exactCenterY()
+            val first = bounds.firstOrNull()
+            if (first == null) {
+                emptyStreak++
+                if (emptyStreak >= EMPTY_STREAK_LIMIT) return@repeat
+            } else {
+                emptyStreak = 0
+            }
+            val cx = first?.exactCenterX() ?: metrics.widthPixels / 2f
+            val cy = first?.exactCenterY() ?: metrics.heightPixels * CENTER_FRACTION
             SupernovaAccessibilityService.swipe(
                 cx, cy, cx, -metrics.heightPixels * SWIPE_OFF_FRACTION, SWIPE_DURATION_MS
             )
             delay(SWIPE_WAIT_MS)
         }
-        SupernovaAccessibilityService.goBack()
         SupernovaAccessibilityService.goHome()
     }
 

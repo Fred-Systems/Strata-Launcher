@@ -941,6 +941,11 @@ class WidgetController(
         }
     }
 
+    private fun installedProvidersOf(provider: ComponentName): AppWidgetProviderInfo? =
+        runCatching {
+            appWidgetManager.getInstalledProviders().firstOrNull { it.provider == provider }
+        }.getOrNull()
+
     // Looked up in the widget's own profile: a work widget's provider isn't
     // among the personal ones.
     private fun installedProvider(provider: String?, userSerial: Long = 0L): AppWidgetProviderInfo? {
@@ -1080,9 +1085,18 @@ class WidgetController(
         val options = WidgetSizing.initialBindOptions(
             spans.first, spans.second, cellWidth, cellHeight, activity.resources.displayMetrics.density
         )
-        val bound = runCatching {
+        var bound = runCatching {
             appWidgetManager.bindAppWidgetIdIfAllowed(widgetId, info.profile, info.provider, options)
         }.getOrDefault(false)
+        val ownProvider = info.provider?.packageName == activity.packageName
+        if (!bound && ownProvider) {
+            // Some ROMs refuse the options bundle (or throw) for the
+            // launcher's own widgets, which need no user consent anyway:
+            // retry bare before involving the allow screen at all.
+            bound = runCatching {
+                appWidgetManager.bindAppWidgetIdIfAllowed(widgetId, info.profile, info.provider, null)
+            }.getOrDefault(false)
+        }
 
         if (bound) {
             WidgetAddTrail.step("bound")
@@ -1102,6 +1116,15 @@ class WidgetController(
         }
         if (asked.isFailure) {
             WidgetAddTrail.step("no allow screen: ${asked.exceptionOrNull()}")
+            if (ownProvider) {
+                // No allow screen exists on this ROM, and consent for our
+                // own widgets is ours to give: place anyway and let the
+                // provider's first update land (finalizeLoaded finds the
+                // provider again if the system never registered the id).
+                WidgetAddTrail.step("no allow screen; own provider placed anyway")
+                proceedToConfigure(info)
+                return
+            }
             WidgetAddTrail.fail("allow screen would not open", launcherState())
             abortPendingWidget()
             Toast.makeText(activity, R.string.widget_bind_failed, Toast.LENGTH_SHORT).show()
@@ -1245,7 +1268,11 @@ class WidgetController(
     }
 
     private fun finalizeLoaded(pending: PendingWidget) {
+        // An id the system never registered (no allow screen on this ROM,
+        // own provider placed anyway) has no AppWidgetProviderInfo by id:
+        // fall back to the provider the picker handed us.
         val info = appWidgetManager.getAppWidgetInfo(pending.widgetId)
+            ?: installedProvidersOf(pending.provider)
         if (info == null) {
             WidgetAddTrail.fail("provider gone before placing", launcherState())
             abortPendingWidget()

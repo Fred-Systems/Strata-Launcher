@@ -180,12 +180,17 @@ class LauncherRepository(private val context: Context) {
             }
         }
         // Bring the pre-Safe recents back (relaunched fresh), then the
-        // caller lands on the regular home screen.
+        // caller lands on the regular home screen. Skipped when the user
+        // turned restoring off — the snapshot is dropped either way.
         if (swapped && com.supernova.launcher.features.FeatureStore.safeClearRecents(context)) {
-            runCatching {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    com.supernova.launcher.features.SafeRecents.onExit(context)
+            if (com.supernova.launcher.features.FeatureStore.safeRestoreRecents(context)) {
+                runCatching {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        com.supernova.launcher.features.SafeRecents.onExit(context)
+                    }
                 }
+            } else {
+                com.supernova.launcher.features.FeatureStore.setSafeRecentsSnapshot(context, emptyList())
             }
         }
     }

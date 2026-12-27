@@ -1,0 +1,61 @@
+Strata Launcher v0.4.33
+
+Presets, agents, and a lot of polish
+- New Presets gallery in Settings (before About): six designed looks — Classic, Minimal Dark, Compact Grid, Magazine, Focus and Workbench — each shown with a live preview of the home screen it makes. Applying one swaps your layout, grid, dock, icons, labels, theme, accent and widget corners, with your current setup saved first as an automatic backup. The old "Apply my exported preset" is gone.
+- The exported/imported backup now covers hidden apps, locked apps, and your Safe Mode: the hidden/locked sets, the Safe Mode allow-list and its home layout. After an import that contained them, Strata offers to set up the codes right then; hidden apps apply as before. The backup never contains the codes themselves.
+
+Agent Transparency (new)
+- New "Thinking" button in the agent panel and on the floating overlay: tap it to watch the agent work in real time — every step it takes, with status (working / waiting for you / done / failed), timestamps and duration, an expandable detail line per step, and the final outcome.
+- Stored only on your device, never sent anywhere; your secrets (passwords, typed text, numbers, downloads) are redacted from the log. "Show Agent Thinking" in AI settings hides the buttons (default: on).
+
+Widgets
+- Corners rebuilt: every Strata widget now draws its own smooth rounded plate behind the content (anti-aliased, exactly your radius, square for "0"), matching the host clip exactly. Weather "picture" backgrounds and the frosted apps-area join in — no more double-arc, mismatched radii, or aliased edges.
+- Every Strata widget gets a Background color menu (long-press, Strata widgets only): a palette of curated colors plus a custom hex — separate from any picture background.
+- Weather hourly line is now a proper time strip you swipe: hours live in a horizontally paged strip (4 hours per page, up to 12 hours), swipe back and forth through the day.
+- Apps area no longer goes blank with many apps: icon sizes step down as the count grows and one automatic smaller retry covers the rest; around 40+ apps it draws small but never breaks.
+
+Smart dock
+- The habit dock is off by default and now actually fills the dock with the apps you reach for at this hour and on this weekday (learned from your launches). Your own dock is kept and restored exactly when you toggle it off.
+
+Shortcuts and the Activities picker
+- The Activities picker and the long-press action sheet now only offer apps you're allowed to see: hidden stays hidden, restricted apps stay out in normal mode (until the restricted code is entered), and in Safe Mode only your Safe Mode apps show.
+- Inside Safe Mode, entering the Safe code (in those pickers' search fields, or the widget search) widens the list: once to every non-restricted app, twice to restricted ones. Outside Safe Mode the restricted code reveals everything, including restricted apps.
+- Strata's Settings shortcut is gone from the shortcuts while Safe Mode is on (or while the restricted code locks Settings); it comes back with them.
+
+Drawer and AI
+- "Fade while sliding in" for the app drawer is now on by default.
+- The first-open experience offers DiceBear avatars alongside the built-in ones (tap to wear, change any time), and a DiceBear face picked from the grid is saved on the tap.
+- The default Pollinations provider now auto-picks a live model on first open (and on provider switch or key save) instead of asking you to fetch one by hand.
+- Avatar previews show a placeholder while the render loads, and selections save before you close the sheet.
+
+Fixes
+- Settings → Backup: pre-import preview now counts hidden, locked and Safe Mode apps too; restore applies them.
+- Habit dock migration: any install that had it on is switched back off once, its dock restored as it was.
+
+Fixes
+- Safe Mode: Strata's built-in apps (Files, Gallery, Camera, Notes, Phone settings) always belong inside Safe Mode and add to the home screen properly — they were keyed to a hard-coded profile serial that never matched on non-owner profiles, and Files/Notes/Phone settings were missing from the always-allowed set entirely.
+- Strata widgets in regular mode: added them in regular mode now appear even if an own alias was admin-locked (they always did in Safe Mode). The start-up widget sweep also no longer deletes the other mode's widget bindings.
+- Safe Mode entry/exit is reconciled at launch, so a restart mid-swap can't leave adds landing in the wrong mode's layout.
+- Page deletion now decides emptiness from the stored layout, not the filtered one: a page holding only locked apps deletes (with Undo) instead of silently doing nothing, and empty pages past the stored page count delete too.
+
+Fixes
+- Widget backgrounds: the host plate now actually draws (the own-package check compared "pkg." against "pkg/class", so every plate was skipped — widgets looked clear and the colour picker did nothing).
+- Avatar placeholder is now clearly visible (0.75 alpha instead of 0.35) while a DiceBear render loads, so the chat never looks blank.
+- Apps area icon budget made more conservative (96px max, tiers at 6/12/24/40 apps) so a crowded area stays under the binder limit.
+- Presets section now has an icon in the Settings root menu.
+- New "Other" smart category: apps that don't match any other category, unless you delete it or no other category is visible.
+- Avatar taps now respond with 36 different shuffled lines instead of repeating one.
+- Thinking panel works for regular chat too (a Thinking chip in the header, timeline of chat replies).
+
+More fixes
+- Weather widget hourly strip rebuilt without a background service (inline flipper pages), the live picture is capped well under the binder limit, and any frame that still won't parcel falls back to a plain weather frame instead of a stuck placeholder.
+- Apps area: icons are always freshly rasterized (or a monogram when an app has none), so cells never show a bare label; a labels-only draw is the last resort before the "too many apps" note.
+- Avatars in the AI chat now actually measure their children (the wrapper never called super.onMeasure, leaving every avatar 0x0 — clickable but blank); DiceBear thumbnails size to fit the dialog so none are cut off on small phones.
+- Safe Mode setup: new "Clear recents when entering Safe Mode" option. It snapshots your recents (Usage Access, explained in a dialog when you tick it), empties recents while locked, and brings the apps back when you leave (opened fresh).
+- Typing a number in search now also finds contacts by their number, with Call and Text buttons on their cards.
+
+More fixes (v0.4.33)
+- Widget adds are resilient on ROMs without the system allow screen: Strata's own widgets retry the bind bare and place anyway instead of failing with "Couldn't add the widget"; a missing provider info at placing time falls back to the picked provider.
+- Live answers in chat: ask for a stock or crypto price ("AAPL stock price", "price of bitcoin") and the reply carries the real quote (Yahoo Finance, no key) plus an interactive history chart — drag across it to inspect any day. "News about X" returns the latest headlines. No model call is spent on these.
+- Avatar changes default to DiceBear (AI settings toggle): asking in chat or through the agent designs DiceBear unless you name a built-in style; with the default off the old built-in-first behaviour returns. Asking for several avatar options now offers several cards to Save from.
+- DiceBear "Save" in chat now always takes effect: saving a DiceBear face supersedes a previously built CUSTOM avatar instead of being silently outranked by it.
