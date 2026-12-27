@@ -301,7 +301,10 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                 val hourly = GeoWeather.hourly(context).getOrNull().orEmpty()
                 ids.forEach { id ->
                     runCatching { render(context, manager, id, weather, hourly) }
-                        .onFailure { com.supernova.launcher.Diagnostics.caught("weather widget", it) }
+                        .onFailure { failure ->
+                            com.supernova.launcher.Diagnostics.caught("weather widget", failure)
+                            runCatching { publishFallback(context, manager, id, weather, hourly) }
+                        }
                 }
             } finally {
                 pending?.finish()
@@ -357,13 +360,10 @@ class WeatherWidgetProvider : AppWidgetProvider() {
             }
         )
         if (flipper) {
-            // Pages of four hours inside the flipper, swiped sideways.
-            hourly.take(HOURS_SHOWN).chunked(HOURS_PER_PAGE).forEach { pageHours ->
-                val page = RemoteViews(context.packageName, R.layout.widget_weather_hours_page)
-                pageHours.forEach { hour ->
-                    page.addView(R.id.widget_weather_hours_page_root, hourCell(context, hour))
-                }
-                views.addView(R.id.widget_weather_hours, page)
+            // One hour per flipper page, added directly (no page level in
+            // between): the shallowest RemoteViews tree that still swipes.
+            hourly.take(HOURS_SHOWN).forEach { hour ->
+                views.addView(R.id.widget_weather_hours, flipCell(context, hour))
             }
         } else {
             // Plain strip: the ROM-proof fallback frame.
@@ -439,6 +439,14 @@ class WeatherWidgetProvider : AppWidgetProvider() {
 
     // The plain weather frame: no picture, no flipper — just the texts.
     // The host plate behind it still rounds the corners.
+    private fun flipCell(context: Context, hour: GeoWeather.HourPoint): RemoteViews {
+        val cell = RemoteViews(context.packageName, R.layout.widget_weather_flipcell)
+        cell.setTextViewText(R.id.widget_hour_time, WeatherUnits.hourLabel(context, hour.label))
+        cell.setImageViewResource(R.id.widget_hour_icon, iconFor(hour.condition, true))
+        cell.setTextViewText(R.id.widget_hour_temp, WeatherUnits.shortTemp(context, hour.tempC))
+        return cell
+    }
+
     private fun hourCell(context: Context, hour: GeoWeather.HourPoint): RemoteViews {
         val cell = RemoteViews(context.packageName, R.layout.widget_weather_hour)
         cell.setTextViewText(R.id.widget_hour_time, WeatherUnits.hourLabel(context, hour.label))
@@ -610,7 +618,6 @@ class WeatherWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val HOURS_SHOWN = 12
-        const val HOURS_PER_PAGE = 4
         const val PLAIN_HOURS = 6
         const val MPH_PER_KMH = 0.621371
         const val FULL_BLEND = 100

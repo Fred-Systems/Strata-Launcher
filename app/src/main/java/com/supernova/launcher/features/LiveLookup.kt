@@ -276,12 +276,13 @@ object LiveLookup {
                 URLEncoder.encode(if (topic == "top stories") "top stories" else topic, "UTF-8") +
                 "&hl=en-US&gl=US&ceid=US:en"
         )
-        val rssTitles = rss?.let { parseRssTitles(it) }.orEmpty()
-        if (rssTitles.isNotEmpty()) {
+        val rssStories = rss?.let { parseRssStories(it) }.orEmpty()
+        if (rssStories.isNotEmpty()) {
             val answer = buildString {
                 append("Latest on $topic:\n")
-                rssTitles.take(MAX_NEWS).forEachIndexed { index, title ->
+                rssStories.take(MAX_NEWS).forEachIndexed { index, (title, snippet) ->
                     append("\n${index + 1}. $title")
+                    if (snippet.isNotBlank()) append(" — $snippet")
                 }
             }
             return LiveResult(answer)
@@ -289,13 +290,21 @@ object LiveLookup {
         return duckNewsLookup(topic)
     }
 
-    private fun parseRssTitles(xml: String): List<String> {
+    // (title, description snippet) per RSS item, source suffix stripped
+    // from the title.
+    private fun parseRssStories(xml: String): List<Pair<String, String>> {
         val items = Regex("<item>(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml)
         return items.mapNotNull { match ->
+            val body = match.groupValues[1]
             val title = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
-                .find(match.groupValues[1])?.groupValues?.getOrNull(1) ?: return@mapNotNull null
-            unescapeHtml(title.trim()).substringBeforeLast(" - ").trim().ifBlank { null }
-        }.distinct().toList()
+                .find(body)?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+            val desc = Regex("<description>(.*?)</description>", RegexOption.DOT_MATCHES_ALL)
+                .find(body)?.groupValues?.getOrNull(1).orEmpty()
+            val snippet = unescapeHtml(desc.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " "))
+                .trim().take(SNIPPET_CHARS)
+            unescapeHtml(title.trim()).substringBeforeLast(" - ").trim()
+                .ifBlank { null }?.let { it to snippet }
+        }.distinctBy { it.first }.toList()
     }
 
     private fun duckNewsLookup(topic: String): LiveResult? {
@@ -478,8 +487,34 @@ object LiveLookup {
         val fahrenheit = com.supernova.launcher.features.WeatherUnits.fahrenheit(context)
         val tempText = com.supernova.launcher.features.WeatherUnits.temp(context, temp)
         val windText = if (fahrenheit) "${(wind * MPH_PER_KMH).toInt()} mph" else "${wind.toInt()} km/h"
-        val answer = "$label in $placeName: $tempText, humidity $humidity%, wind $windText." +
-            if (condition == GeoWeather.Condition.RAIN) " Bring an umbrella." else ""
+        val coming = runCatching {
+            val hourly = JSONObject(forecastText).optJSONObject("hourly")
+            val times = hourly?.optJSONArray("time") ?: org.json.JSONArray()
+            val temps = hourly?.optJSONArray("temperature_2m") ?: org.json.JSONArray()
+            val now = System.currentTimeMillis()
+            val parts = mutableListOf<String>()
+            var i = 0
+            while (i < minOf(times.length(), temps.length()) && parts.size < COMING_HOURS) {
+                val raw = times.optString(i)
+                val at = runCatching {
+                    java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(raw)?.time
+                }.getOrNull()
+                if (at != null && at >= now - 900_000) {
+                    val hour = raw.substringAfterLast('T').take(5)
+                    val label = com.supernova.launcher.features.WeatherUnits.hourLabel(context, hour)
+                    val temp = com.supernova.launcher.features.WeatherUnits
+                        .shortTemp(context, temps.optDouble(i))
+                    parts += "$label $temp"
+                }
+                i++
+            }
+            parts.joinToString(", ")
+        }.getOrNull().orEmpty()
+        val answer = buildString {
+            append("$label in $placeName: $tempText, humidity $humidity%, wind $windText.")
+            if (condition == GeoWeather.Condition.RAIN) append(" Bring an umbrella.")
+            if (coming.isNotBlank()) append(" Coming hours: $coming.")
+        }
         return LiveResult(answer)
     }
 
@@ -522,4 +557,6 @@ object LiveLookup {
     private const val MAX_POINTS = 120
     private const val HISTORY_DAYS = 365
     private const val MAX_NEWS = 5
+    private const val SNIPPET_CHARS = 220
+    private const val COMING_HOURS = 6
 }

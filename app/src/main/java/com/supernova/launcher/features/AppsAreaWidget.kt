@@ -228,45 +228,66 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    @Suppress("ReturnCount")
     private fun iconBitmap(context: Context, app: CarouselApp, sizePx: Int): Bitmap {
         // The home screen's own rendering first — icon pack, themed
-        // icons, shape and per-app custom icons included — the raw
-        // package icon only as a fallback. Always rasterized into a FRESH
-        // bitmap: the catalog hands out cache-owned drawables whose
-        // bitmaps the cache may recycle under us, which showed up as
-        // cells with a label and no icon.
+        // icons, shape and per-app custom icons included. The catalog
+        // hands out drawables that can be blank placeholders while the
+        // real icon renders async (that is what left cells label-only
+        // since the icon-look change): rasterize, check for visible
+        // pixels, and fall through to the raw package icon, then a
+        // monogram. Always a FRESH bitmap, never a cache-owned one.
         val home = runCatching {
             context.appGraph.catalog.iconFor(
                 LaunchableApp(app.packageName, app.className, app.label)
             )
         }.getOrNull()
-        val drawable = home ?: runCatching {
+        val fromHome = home?.let { rasterizeDrawable(it, sizePx) }
+        if (fromHome != null && hasVisiblePixel(fromHome)) return fromHome
+        val raw = runCatching {
             context.packageManager.getActivityIcon(
                 ComponentName(app.packageName, app.className)
             )
         }.getOrNull()
-        return rasterize(context, drawable, app, sizePx)
+        val fromRaw = raw?.let { rasterizeDrawable(it, sizePx) }
+        if (fromRaw != null && hasVisiblePixel(fromRaw)) return fromRaw
+        return monogram(context, app, sizePx)
     }
 
-    // A fresh sizePx bitmap of the drawable (or a monogram when there is
-    // no drawable at all), never null: an apps-area cell must always show
-    // something icon-shaped.
-    @Suppress("MagicNumber")
-    private fun rasterize(
-        context: Context,
-        drawable: android.graphics.drawable.Drawable?,
-        app: CarouselApp,
+    private fun rasterizeDrawable(
+        drawable: android.graphics.drawable.Drawable,
         sizePx: Int
     ): Bitmap {
         val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        if (drawable != null) {
-            runCatching {
-                drawable.setBounds(0, 0, sizePx, sizePx)
-                drawable.draw(canvas)
-                return out
+        drawable.setBounds(0, 0, sizePx, sizePx)
+        drawable.draw(canvas)
+        return out
+    }
+
+    // Any non-transparent pixel in a coarse sample grid: distinguishes a
+    // real icon (even an adaptive one with transparent corners) from a
+    // blank placeholder render.
+    private fun hasVisiblePixel(bitmap: Bitmap): Boolean {
+        val step = maxOf(1, minOf(bitmap.width, bitmap.height) / PIXEL_SAMPLE_DIVISOR)
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                if (android.graphics.Color.alpha(bitmap.getPixel(x, y)) > 0) return true
+                x += step
             }
+            y += step
         }
+        return false
+    }
+
+    // The monogram fallback: the app's initial on an accent disc, used when
+    // neither the rendered nor the raw icon produced any pixels.
+    @Suppress("MagicNumber")
+    private fun monogram(context: Context, app: CarouselApp, sizePx: Int): Bitmap {
+        val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
         // Monogram fallback: the app's initial on an accent disc.
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
         val accent = runCatching {
@@ -313,6 +334,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         private const val DENSE4_ICON_PX = 36
         // Last-ditch size when the full-size update would not bind.
         private const val FALLBACK_ICON_PX = 32
+        private const val PIXEL_SAMPLE_DIVISOR = 8
         // The flattest area aspect the grid is worked out for, and its most
         // columns.
         private const val MIN_AREA_ASPECT = 0.05f

@@ -835,9 +835,22 @@ class AiActivity : AppCompatActivity() {
                 addFormattedMessage(content, stripAvatarMarker(msg.text), widthFraction = 0.78f, onLongPress = hold)
                 avatarConfigs.forEach { config -> addAvatarCard(content, config) }
                 chartConfigsFromText(msg.text).forEach { chart -> addChartCard(content, chart) }
-                content.addView(NovaUi.body(this, timeLabel(msg.ts), 10f).apply {
+                val timeRow = NovaUi.row(this)
+                timeRow.addView(NovaUi.body(this, timeLabel(msg.ts), 10f).apply {
                     setPadding(NovaUi.dp(this@AiActivity, 4), NovaUi.dp(this@AiActivity, 2), 0, 0)
                 })
+                if (msg.role == "assistant") {
+                    timeRow.addView(
+                        NovaUi.iconButton(this, R.drawable.ic_listen, "Listen") {
+                            speakAloud(msg.text)
+                        }.apply {
+                            val listenPx = NovaUi.dp(this@AiActivity, LISTEN_BUTTON_DP)
+                            layoutParams = LinearLayout.LayoutParams(listenPx, listenPx)
+                                .apply { marginStart = NovaUi.dp(this@AiActivity, 6) }
+                        }
+                    )
+                }
+                content.addView(timeRow)
                 messagesColumn.addView(row)
             }
         }
@@ -865,15 +878,21 @@ class AiActivity : AppCompatActivity() {
     // Strata's answer just changes that answer, with no reply.
     private fun showMessageMenu(index: Int, msg: FeatureStore.ChatMsg) {
         val mine = msg.role == "user"
+        val items = if (mine) {
+            listOf("Copy", "Select text", "Edit", "Delete")
+        } else {
+            listOf("Listen", "Copy", "Select text", "Edit", "Delete")
+        }
         NovaUi.menu(
             this,
             if (mine) "Your message" else "Strata's message",
-            listOf("Copy", "Select text", "Edit", "Delete")
+            items
         ) { which ->
-            when (which) {
-                0 -> copyText(msg.text)
-                1 -> showSelectableText(msg.text)
-                2 -> editMessage(index, msg)
+            when (items[which]) {
+                "Listen" -> speakAloud(msg.text)
+                "Copy" -> copyText(msg.text)
+                "Select text" -> showSelectableText(msg.text)
+                "Edit" -> editMessage(index, msg)
                 else -> {
                     val msgs = currentMessages().toMutableList()
                     if (index in msgs.indices) {
@@ -884,6 +903,21 @@ class AiActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+    }
+
+    // Reads a message aloud (the Listen menu item and the speaker button);
+    // says so plainly when this phone has no voice engine.
+    private fun speakAloud(text: String) {
+        val clean = stripAvatarMarker(text)
+        if (!Speaker.speak(this, clean)) {
+            toast("No text-to-speech voice on this phone.")
+        }
+    }
+
+    private fun maybeAutoSpeak(answer: String) {
+        if (FeatureStore.rawFlag(this, "ai_auto_speak")) {
+            Speaker.speak(this, stripAvatarMarker(answer))
         }
     }
 
@@ -1005,11 +1039,14 @@ class AiActivity : AppCompatActivity() {
         pickDocument.launch(arrayOf("*/*"))
     }
 
-    // Voice-to-text for the message field: speech in, text in the box.
+    // Voice-to-text for the message field: speech in, text in the box. The
+    // way listening works (system recognizer, on-device, or recording) is
+    // one shared setting (VoiceInput): Automatic tries in that order and
+    // keeps whichever works as the new default.
     private val voicePermission = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) launchSpeech() else toast("Microphone permission denied — voice typing needs it.")
+        if (granted) beginVoice() else toast("Microphone permission denied — voice typing needs it.")
     }
 
     private val voiceInput = registerForActivityResult(
@@ -1019,35 +1056,104 @@ class AiActivity : AppCompatActivity() {
         val spoken = result.data
             ?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
             ?.firstOrNull().orEmpty()
-        if (spoken.isNotBlank()) {
-            val existing = input.text?.toString().orEmpty()
-            val merged = if (existing.isBlank()) spoken
-            else existing.trimEnd() + " " + spoken
-            input.setText(merged)
-            input.setSelection(merged.length)
-        }
+        mergeSpoken(spoken)
     }
 
     private fun startVoiceTyping() {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
-            launchSpeech()
+            beginVoice()
         } else {
             voicePermission.launch(android.Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    private fun launchSpeech() {
-        val intent = android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(
-                android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-            )
-            putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Speak your message")
+    private fun beginVoice() {
+        when (com.supernova.launcher.ui.VoiceInput.plan(this)) {
+            com.supernova.launcher.ui.VoiceInput.Plan.RECOGNIZER -> launchSpeech()
+            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE -> listenOnDeviceVoice()
+            com.supernova.launcher.ui.VoiceInput.Plan.RECORD -> toggleRecordChat()
         }
-        runCatching { voiceInput.launch(intent) }
-            .onFailure { toast("Voice typing is not available on this phone.") }
+    }
+
+    // The recognizer intent couldn't even be launched (no app handles it on
+    // this phone): switch to the next way that works and make it the
+    // default, so the next tap goes straight there.
+    private fun fallbackVoice() {
+        val next = if (com.supernova.launcher.ui.VoiceInput.onDeviceAvailable(this)) {
+            com.supernova.launcher.ui.VoiceInput.setMode(
+                this, com.supernova.launcher.ui.VoiceInput.MODE_ON_DEVICE
+            )
+            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE
+        } else {
+            com.supernova.launcher.ui.VoiceInput.setMode(
+                this, com.supernova.launcher.ui.VoiceInput.MODE_RECORD
+            )
+            com.supernova.launcher.ui.VoiceInput.Plan.RECORD
+        }
+        toast(
+            if (next == com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE) {
+                "System voice typing isn't available — switched to on-device speech (now the default)."
+            } else {
+                "No voice typing on this phone — switched to recording (now the default)."
+            }
+        )
+        when (next) {
+            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE -> listenOnDeviceVoice()
+            else -> toggleRecordChat()
+        }
+    }
+
+    private fun listenOnDeviceVoice() {
+        com.supernova.launcher.ui.VoiceInput.listenOnDevice(
+            this,
+            onText = { spoken -> mergeSpoken(spoken) },
+            onError = { fallbackVoice() }
+        )
+    }
+
+    private fun toggleRecordChat() {
+        val started = com.supernova.launcher.ui.VoiceInput.toggleRecord(this) { file ->
+            attachRecording(file)
+        }
+        if (started) {
+            toast(
+                if (com.supernova.launcher.ui.VoiceInput.isRecording) {
+                    "Recording… tap the mic again to stop."
+                } else {
+                    "Recording stopped."
+                }
+            )
+        } else {
+            toast("Couldn't start recording.")
+        }
+    }
+
+    private fun attachRecording(file: java.io.File) {
+        val bytes = file.readBytes()
+        val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        pendingAttachment = AiAttachment(
+            name = file.name,
+            mime = "audio/mp4",
+            imageBase64 = encoded,
+            sizeBytes = bytes.size.toLong()
+        )
+        refreshAttachRow()
+        toast("Voice message attached — send when ready.")
+    }
+
+    private fun mergeSpoken(spoken: String) {
+        if (spoken.isBlank()) return
+        val existing = input.text?.toString().orEmpty()
+        val merged = if (existing.isBlank()) spoken else existing.trimEnd() + " " + spoken
+        input.setText(merged)
+        input.setSelection(merged.length)
+    }
+
+    private fun launchSpeech() {
+        runCatching { voiceInput.launch(com.supernova.launcher.ui.VoiceInput.recognizerIntent()) }
+            .onFailure { fallbackVoice() }
     }
 
     // Reads the picked file: images are shrunk to a sane size and encoded,
@@ -1695,6 +1801,7 @@ class AiActivity : AppCompatActivity() {
                         appendAssistant(stored)
                         refreshMessages()
                         avatarResponded(live.answer)
+                        maybeAutoSpeak(live.answer)
                     } else {
                         AgentActivityLog.finishChat("I could not answer that. Live lookup failed.")
                         sendChatNormal(text)
@@ -1724,6 +1831,7 @@ class AiActivity : AppCompatActivity() {
                     tempChat = cur.copy(messages = cur.messages + FeatureStore.ChatMsg("assistant", answer))
                     refreshMessages()
                     avatarResponded(answer)
+                    maybeAutoSpeak(answer)
                     if (!resumed) {
                         val who = FeatureStore.aiName(this@AiActivity).ifBlank { "Strata" }
                         FeatureStore.notifyAi(this@AiActivity, who, answer)
@@ -1737,6 +1845,7 @@ class AiActivity : AppCompatActivity() {
             runOnUiThread {
                 if (resumed) refreshMessages()
                 avatarResponded(answer)
+                maybeAutoSpeak(answer)
                 maybeNameChat(chatId)
             }
         }
@@ -2819,6 +2928,34 @@ class AiActivity : AppCompatActivity() {
         column.addView(NovaUi.body(this,
             "My face in the header and beside my messages. Hide it and the chat is " +
                 "text-only; the avatar itself is unchanged.", 13f))
+        val autoSpeak = CheckBox(this).apply {
+            text = "Read replies aloud automatically"
+            isChecked = FeatureStore.rawFlag(this@AiActivity, "ai_auto_speak")
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setRawFlag(this@AiActivity, "ai_auto_speak", checked)
+            }
+        }
+        column.addView(autoSpeak)
+        column.addView(NovaUi.body(this,
+            "Off: tap the speaker button under a reply (or Listen in its menu) to hear it read out.", 13f))
+        val voiceMode = NovaUi.button(this,
+            "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
+            val modes = listOf(
+                com.supernova.launcher.ui.VoiceInput.MODE_AUTO to "Automatic",
+                com.supernova.launcher.ui.VoiceInput.MODE_RECOGNIZER to "System voice typing",
+                com.supernova.launcher.ui.VoiceInput.MODE_ON_DEVICE to "On-device speech (Android 12+)",
+                com.supernova.launcher.ui.VoiceInput.MODE_RECORD to "Record audio (voice messages)"
+            )
+            NovaUi.menu(this, "Voice input", modes.map { it.second }) { which ->
+                com.supernova.launcher.ui.VoiceInput.setMode(this, modes[which].first)
+                toast("Voice input: ${modes[which].second}.")
+            }
+        }
+        column.addView(voiceMode)
+        column.addView(NovaUi.body(this,
+            "Shared by chat and the search bars. Automatic tries the system recognizer, then " +
+                "on-device speech, then recording — and keeps whichever works as the default.", 13f))
         val diceDefault = CheckBox(this).apply {
             text = "DiceBear by default for avatar changes"
             isChecked = FeatureStore.avatarDicebearDefault(this@AiActivity)
@@ -3419,6 +3556,7 @@ class AiActivity : AppCompatActivity() {
         private const val RESPONDING_HOLD_MS = 1200L
         // Most avatar preview cards one reply may offer.
         private const val MAX_AVATAR_CARDS = 4
+        private const val LISTEN_BUTTON_DP = 30
         // The DiceBear suggestion grid: how many faces per batch/row, and
         // the render size a thumbnail is fetched at.
         private const val DICE_BATCH_COUNT = 12

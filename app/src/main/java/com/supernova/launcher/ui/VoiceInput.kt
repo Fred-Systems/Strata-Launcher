@@ -1,0 +1,184 @@
+package com.supernova.launcher.ui
+
+import android.content.Context
+import android.content.Intent
+import android.media.MediaRecorder
+import android.os.Build
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import com.supernova.launcher.features.FeatureStore
+import java.io.File
+
+// How voice input works, shared by the AI chat and the search bars (one
+// setting, ai_input "voice_input_mode"): "auto" (default) tries the
+// recognizer intent, then the on-device recognizer (Android 12+), then
+// recording — and whichever way first works becomes the stored default.
+// Explicit modes: "recognizer", "ondevice", "record".
+@Suppress("TooManyFunctions")
+object VoiceInput {
+
+    enum class Plan { RECOGNIZER, ON_DEVICE, RECORD }
+
+    const val MODE_AUTO = "auto"
+    const val MODE_RECOGNIZER = "recognizer"
+    const val MODE_ON_DEVICE = "ondevice"
+    const val MODE_RECORD = "record"
+
+    fun mode(context: Context): String =
+        FeatureStore.rawString(context, KEY_MODE, MODE_AUTO).ifBlank { MODE_AUTO }
+
+    fun setMode(context: Context, mode: String) =
+        FeatureStore.setRawString(context, KEY_MODE, mode)
+
+    fun modeLabel(context: Context): String = when (mode(context)) {
+        MODE_RECOGNIZER -> "System voice typing"
+        MODE_ON_DEVICE -> "On-device speech"
+        MODE_RECORD -> "Record audio"
+        else -> "Automatic"
+    }
+
+    // A recognizer activity exists to answer ACTION_RECOGNIZE_SPEECH.
+    fun recognizerAvailable(context: Context): Boolean =
+        runCatching {
+            context.packageManager.queryIntentActivities(
+                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0
+            ).isNotEmpty()
+        }.getOrDefault(false)
+
+    fun onDeviceAvailable(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+
+    // The way to listen now. In auto mode the first working way wins and is
+    // stored as the new default, so a phone without a recognizer app stops
+    // falling through the chain on every tap.
+    fun plan(context: Context): Plan {
+        val chosen = mode(context)
+        val wanted = when (chosen) {
+            MODE_RECOGNIZER -> Plan.RECOGNIZER
+            MODE_ON_DEVICE -> if (onDeviceAvailable(context)) Plan.ON_DEVICE else Plan.RECORD
+            MODE_RECORD -> Plan.RECORD
+            else -> autoPlan(context)
+        }
+        return wanted
+    }
+
+    private fun autoPlan(context: Context): Plan {
+        val picked = when {
+            recognizerAvailable(context) -> Plan.RECOGNIZER
+            onDeviceAvailable(context) -> Plan.ON_DEVICE
+            else -> Plan.RECORD
+        }
+        if (picked != Plan.RECOGNIZER) {
+            setMode(context, modeName(picked))
+        }
+        return picked
+    }
+
+    private fun modeName(plan: Plan): String = when (plan) {
+        Plan.RECOGNIZER -> MODE_RECOGNIZER
+        Plan.ON_DEVICE -> MODE_ON_DEVICE
+        Plan.RECORD -> MODE_RECORD
+    }
+
+    fun recognizerIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        .putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+        )
+        .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak now")
+
+    // On-device speech (Android 12+): heard text arrives via [onText];
+    // [onError] fires when the engine can't help (caller falls back).
+    fun listenOnDevice(context: Context, onText: (String) -> Unit, onError: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            onError()
+            return
+        }
+        val recognizer = runCatching {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        }.getOrNull()
+        if (recognizer == null) {
+            onError()
+            return
+        }
+        recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onResults(results: android.os.Bundle?) {
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty()
+                recognizer.destroy()
+                if (text.isNotBlank()) onText(text) else onError()
+            }
+
+            override fun onError(error: Int) {
+                recognizer.destroy()
+                onError()
+            }
+
+            override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onPartialResults(partialResults: android.os.Bundle?) = Unit
+            override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
+        })
+        runCatching { recognizer.startListening(recognizerIntent()) }
+            .onFailure { recognizer.destroy(); onError() }
+    }
+
+    // -- Recording fallback ---------------------------------------------------
+    // When no recognizer exists at all, the mic still captures audio: the
+    // chat attaches it as a voice message. Search can't transcribe audio,
+    // so search falls back to the phone's voice web search instead.
+
+    private var recorder: MediaRecorder? = null
+    private var recordingFile: File? = null
+
+    val isRecording: Boolean get() = recorder != null
+
+    // Toggles recording: starts when idle, stops and hands back the file
+    // when tapped again. False = couldn't start (caller explains).
+    fun toggleRecord(context: Context, onStopped: (File) -> Unit): Boolean {
+        val active = recorder
+        if (active != null) {
+            recorder = null
+            runCatching { active.stop() }
+            runCatching { active.release() }
+            val file = recordingFile
+            recordingFile = null
+            if (file != null && file.length() > 0) onStopped(file)
+            return true
+        }
+        val file = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+        val created = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(context)
+        } else {
+            @Suppress("DEPRECATION") MediaRecorder()
+        }
+        return runCatching {
+            created.setAudioSource(MediaRecorder.AudioSource.MIC)
+            created.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            created.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            created.setOutputFile(file.absolutePath)
+            created.setMaxDuration(RECORD_MAX_MS)
+            created.prepare()
+            created.start()
+            recorder = created
+            recordingFile = file
+            true
+        }.getOrDefault(false)
+    }
+
+    fun stopRecording() {
+        val active = recorder ?: return
+        recorder = null
+        runCatching { active.stop() }
+        runCatching { active.release() }
+        recordingFile = null
+    }
+
+    private const val KEY_MODE = "voice_input_mode"
+    private const val RECORD_MAX_MS = 120_000
+}

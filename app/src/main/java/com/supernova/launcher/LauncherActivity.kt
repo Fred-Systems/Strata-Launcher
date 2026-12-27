@@ -525,8 +525,49 @@ class LauncherActivity :
     }
 
     override fun startVoiceSearch() {
-        // No recognizer to answer: the phone's own voice search instead.
-        if (runCatching { voiceSearchLauncher.launch(com.supernova.launcher.ui.VoiceSearch.listenIntent()) }.isFailure) {
+        // The shared voice plan (chat and search use one setting): system
+        // recognizer first, then on-device speech; recording can't search,
+        // so it falls back to the phone's voice web search.
+        when (com.supernova.launcher.ui.VoiceInput.plan(this)) {
+            com.supernova.launcher.ui.VoiceInput.Plan.RECOGNIZER -> {
+                if (runCatching {
+                        voiceSearchLauncher.launch(com.supernova.launcher.ui.VoiceSearch.listenIntent())
+                    }.isFailure
+                ) {
+                    fallbackSearchVoice()
+                }
+            }
+            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE -> listenOnDeviceSearch()
+            com.supernova.launcher.ui.VoiceInput.Plan.RECORD ->
+                com.supernova.launcher.ui.VoiceSearch.webSearch(this)
+        }
+    }
+
+    private fun listenOnDeviceSearch() {
+        com.supernova.launcher.ui.VoiceInput.listenOnDevice(
+            this,
+            onText = { said ->
+                if (::drawer.isInitialized && drawer.isVisible) hideDrawer()
+                if (feed.isOpen) feed.setBehindSearch(true)
+                search.open(said)
+            },
+            onError = { fallbackSearchVoice() }
+        )
+    }
+
+    // The recognizer intent couldn't launch and on-device speech failed:
+    // keep whichever fallback the plan settles on as the stored default,
+    // then the phone's voice web search takes the words.
+    private fun fallbackSearchVoice() {
+        if (com.supernova.launcher.ui.VoiceInput.onDeviceAvailable(this)) {
+            com.supernova.launcher.ui.VoiceInput.setMode(
+                this, com.supernova.launcher.ui.VoiceInput.MODE_ON_DEVICE
+            )
+            listenOnDeviceSearch()
+        } else {
+            com.supernova.launcher.ui.VoiceInput.setMode(
+                this, com.supernova.launcher.ui.VoiceInput.MODE_RECORD
+            )
             com.supernova.launcher.ui.VoiceSearch.webSearch(this)
         }
     }
