@@ -12,7 +12,7 @@ import java.util.Locale
 // history (Yahoo Finance chart API, free, no key) and headlines (DuckDuckGo Lite). A chat
 // turn that asks for one of these gets the fetched numbers as its reply —
 // plus a CHART_JSON line the chat renders as an interactive chart card.
-@Suppress("ReturnCount", "MagicNumber", "LongMethod", "CyclomaticComplexMethod")
+@Suppress("ReturnCount", "MagicNumber", "LongMethod", "CyclomaticComplexMethod", "TooManyFunctions")
 object LiveLookup {
 
     data class ChartData(
@@ -82,6 +82,10 @@ object LiveLookup {
     fun looksLive(query: String): Boolean {
         val lower = query.lowercase()
         if ("news" in lower || "headline" in lower || "headlines" in lower) return true
+        val weatherAsk = listOf("weather", "temperature", "forecast", "raining").any { it in lower }
+        if (weatherAsk) return true
+        val convertAsk = "convert" in lower || CURRENCY_PATTERN.containsMatchIn(lower)
+        if (convertAsk || "wikipedia" in lower || "what time" in lower) return true
         val cryptoHit = CRYPTO.keys.any { it in lower }
         val priced = listOf("price", "worth", "$", "cost").any { it in lower }
         if (cryptoHit && priced) return true
@@ -92,15 +96,21 @@ object LiveLookup {
         return ticker != null && PRICE_WORDS.any { it in lower }
     }
 
-    suspend fun lookup(query: String): LiveResult? = withContext(Dispatchers.IO) {
-        runCatching {
-            val lower = query.lowercase()
-            when {
-                "news" in lower || "headline" in lower -> newsLookup(query)
-                else -> quoteLookup(query, lower)
-            }
-        }.getOrNull()
-    }
+    suspend fun lookup(context: android.content.Context, query: String): LiveResult? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val lower = query.lowercase()
+                when {
+                    "news" in lower || "headline" in lower -> newsLookup(query)
+                    currencyAmount(lower) != null -> currencyLookup(lower)
+                    isTimeQuery(lower) -> timeLookup(lower)
+                    "wikipedia" in lower -> wikipediaLookup(query)
+                    "weather" in lower || "temperature" in lower || "forecast" in lower ||
+                        "raining" in lower -> weatherLookup(context, lower)
+                    else -> quoteLookup(query, lower)
+                }
+            }.getOrNull()
+        }
 
     // -- Yahoo Finance quotes (free chart API, no key) ------------------------
 
@@ -116,7 +126,7 @@ object LiveLookup {
 
     private fun fetchYahoo(symbol: String): YahooQuote? {
         val url = "https://query1.finance.yahoo.com/v8/finance/chart/" +
-            URLEncoder.encode(symbol, "UTF-8") + "?range=3mo&interval=1d"
+            URLEncoder.encode(symbol, "UTF-8") + "?range=1y&interval=1d"
         var connection: HttpURLConnection? = null
         val text = try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -244,29 +254,236 @@ object LiveLookup {
         return Triple(ticker, ticker, "$")
     }
 
-    // -- News (DuckDuckGo Lite) ------------------------------------------------
+    // -- News: Google News RSS first (real headlines), DuckDuckGo Lite after --
+
+    private fun cleanTopic(query: String): String {
+        var topic = query.lowercase()
+        val leads = listOf(
+            "what's", "whats", "latest", "top stories", "news about", "news on", "about", "the latest"
+        )
+        for (lead in leads) {
+            if (topic.startsWith(lead)) topic = topic.removePrefix(lead).trim()
+        }
+        topic = topic.removeSuffix(" news").removeSuffix(" headlines").trim()
+        topic = topic.removePrefix("about ").trim()
+        return topic.ifBlank { "top stories" }
+    }
 
     private fun newsLookup(query: String): LiveResult? {
-        val topic = query.substringAfter("news", "").substringAfter("about", "").trim()
-            .ifBlank { query.removeSuffix(" news").trim() }
-        val searchText = if (topic.isBlank()) query else "$topic news"
+        val topic = cleanTopic(query)
+        val rss = httpGet(
+            "https://news.google.com/rss/search?q=" +
+                URLEncoder.encode(if (topic == "top stories") "top stories" else topic, "UTF-8") +
+                "&hl=en-US&gl=US&ceid=US:en"
+        )
+        val rssTitles = rss?.let { parseRssTitles(it) }.orEmpty()
+        if (rssTitles.isNotEmpty()) {
+            val answer = buildString {
+                append("Latest on $topic:\n")
+                rssTitles.take(MAX_NEWS).forEachIndexed { index, title ->
+                    append("\n${index + 1}. $title")
+                }
+            }
+            return LiveResult(answer)
+        }
+        return duckNewsLookup(topic)
+    }
+
+    private fun parseRssTitles(xml: String): List<String> {
+        val items = Regex("<item>(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml)
+        return items.mapNotNull { match ->
+            val title = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
+                .find(match.groupValues[1])?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+            unescapeHtml(title.trim()).substringBeforeLast(" - ").trim().ifBlank { null }
+        }.distinct().toList()
+    }
+
+    private fun duckNewsLookup(topic: String): LiveResult? {
         val html = httpGet(
-            "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode(searchText, "UTF-8")
+            "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode("$topic news", "UTF-8")
         ) ?: return null
         val titles = Regex("""class='result-link'[^>]*>([^<]+)</a>""").findAll(html)
             .map { unescapeHtml(it.groupValues[1].trim()) }.toList()
         val snippets = Regex("""class='result-snippet'[^>]*>([^<]+)""").findAll(html)
             .map { unescapeHtml(it.groupValues[1].trim()) }.toList()
-        if (titles.isEmpty()) return null
+        // Homepage-shaped results (the outlet's front page, not a story) are
+        // noise for a "latest news" ask; keep story-shaped titles only.
+        val stories = titles.filter { title ->
+            snippets.getOrNull(titles.indexOf(title))?.isNotBlank() == true
+        }
+        val picked = stories.ifEmpty { titles }
+        if (picked.isEmpty()) return null
         val answer = buildString {
-            append("Latest on ${topic.ifBlank { "that" }}:\n")
-            titles.take(MAX_NEWS).forEachIndexed { index, title ->
+            append("Latest on $topic:\n")
+            picked.take(MAX_NEWS).forEachIndexed { index, title ->
                 append("\n${index + 1}. $title")
-                snippets.getOrNull(index)?.let { append(" — $it") }
             }
         }
         return LiveResult(answer)
     }
+
+
+    // -- Currency conversion (open.er-api.com, free, no key) -------------------
+
+    private val CURRENCY_PATTERN = Regex("(\\d+(?:\\.\\d+)?)\\s*([a-z]{3})\\s+(?:to|in)\\s*([a-z]{3})")
+    private val CURRENCY_NAMES = mapOf(
+        "dollar" to "USD", "dollars" to "USD", "euro" to "EUR", "euros" to "EUR",
+        "pound" to "GBP", "pounds" to "GBP", "yen" to "JPY", "franc" to "CHF",
+        "francs" to "CHF", "shekel" to "ILS", "shekels" to "ILS", "rupee" to "INR",
+        "rupees" to "INR", "yuan" to "CNY"
+    )
+
+    private fun currencyCode(token: String): String? {
+        val word = token.lowercase(Locale.US)
+        return CURRENCY_NAMES[word] ?: word.takeIf { it.length == 3 && it.all { c -> c.isLetter() } }
+            ?.uppercase(Locale.US)
+    }
+
+    private fun currencyAmount(lower: String): Triple<Double, String, String>? {
+        val convert = Regex("convert\\s+([0-9][0-9.,]*)\\s+([a-z ]+)\\s+to\\s+([a-z ]+)").find(lower)
+        val match = convert ?: CURRENCY_PATTERN.find(lower) ?: return null
+        val amount = match.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
+        val from = currencyCode(match.groupValues[2].trim().split(" ").lastOrNull().orEmpty()) ?: return null
+        val to = currencyCode(match.groupValues[3].trim().split(" ").lastOrNull().orEmpty()) ?: return null
+        return Triple(amount, from, to)
+    }
+
+    private fun currencyLookup(lower: String): LiveResult? {
+        val (amount, from, to) = currencyAmount(lower) ?: return null
+        if (from == to) {
+            return LiveResult("${formatNum(amount)} $from is just $from — same currency.")
+        }
+        val text = httpGet("https://open.er-api.com/v6/latest/$from") ?: return null
+        val rates = runCatching { JSONObject(text).optJSONObject("rates") }.getOrNull() ?: return null
+        if (!rates.has(to)) return null
+        val converted = amount * rates.optDouble(to)
+        return LiveResult(
+            "${formatNum(amount)} $from = ${formatNum(converted)} $to " +
+                "(1 $from ≈ ${formatNum(rates.optDouble(to))} $to)."
+        )
+    }
+
+    private fun formatNum(value: Double): String =
+        if (value >= 1000) String.format(Locale.US, "%,.2f", value)
+        else String.format(Locale.US, "%.2f", value)
+
+    // -- Time in a city (java.time, no network) --------------------------------
+
+    private val CITY_ZONES = mapOf(
+        "tokyo" to "Asia/Tokyo", "seoul" to "Asia/Seoul", "beijing" to "Asia/Shanghai",
+        "shanghai" to "Asia/Shanghai", "hong kong" to "Asia/Hong_Kong",
+        "singapore" to "Asia/Singapore", "bangkok" to "Asia/Bangkok",
+        "mumbai" to "Asia/Kolkata", "india" to "Asia/Kolkata", "delhi" to "Asia/Kolkata",
+        "dhaka" to "Asia/Dhaka", "karachi" to "Asia/Karachi", "dubai" to "Asia/Dubai",
+        "jerusalem" to "Asia/Jerusalem", "tel aviv" to "Asia/Jerusalem",
+        "cairo" to "Africa/Cairo", "lagos" to "Africa/Lagos", "nairobi" to "Africa/Nairobi",
+        "london" to "Europe/London", "paris" to "Europe/Paris", "berlin" to "Europe/Berlin",
+        "madrid" to "Europe/Madrid", "rome" to "Europe/Rome", "moscow" to "Europe/Moscow",
+        "reykjavik" to "Atlantic/Reykjavik", "new york" to "America/New_York",
+        "los angeles" to "America/Los_Angeles", "san francisco" to "America/Los_Angeles",
+        "chicago" to "America/Chicago", "denver" to "America/Denver",
+        "toronto" to "America/Toronto", "mexico city" to "America/Mexico_City",
+        "sao paulo" to "America/Sao_Paulo", "sydney" to "Australia/Sydney",
+        "perth" to "Australia/Perth", "auckland" to "Pacific/Auckland",
+        "honolulu" to "Pacific/Honolulu", "anchorage" to "America/Anchorage",
+        "utc" to "UTC", "gmt" to "UTC"
+    )
+
+    private fun isTimeQuery(lower: String): Boolean =
+        (lower.contains("time in") || lower.contains("what time")) &&
+            CITY_ZONES.keys.any { it in lower }
+
+    private fun timeLookup(lower: String): LiveResult? {
+        val city = CITY_ZONES.entries.firstOrNull { it.key in lower } ?: return null
+        val zone = runCatching { java.time.ZoneId.of(city.value) }.getOrNull() ?: return null
+        val now = java.time.ZonedDateTime.now(zone)
+        val formatted = java.time.format.DateTimeFormatter
+            .ofPattern("h:mm a · EEEE, d MMMM yyyy", Locale.US)
+            .format(now)
+        val niceName = city.key.replaceFirstChar { it.uppercase() }
+        return LiveResult("In $niceName it is $formatted.")
+    }
+
+    // -- Wikipedia summary (explicit "wikipedia" asks) --------------------------
+
+    private fun wikipediaLookup(query: String): LiveResult? {
+        var topic = query.lowercase()
+        for (lead in listOf("wikipedia", "who is", "what is", "tell me about", "about")) {
+            topic = topic.removePrefix(lead).trim()
+        }
+        topic = topic.removeSuffix("wikipedia").trim().trim('?')
+        if (topic.isBlank()) return null
+        val title = topic.split(" ").joinToString("_") { it.replaceFirstChar { c -> c.uppercase() } }
+        val text = httpGet(
+            "https://en.wikipedia.org/api/rest_v1/page/summary/" +
+                URLEncoder.encode(title, "UTF-8").replace("+", "%20")
+        ) ?: return null
+        val json = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        val extract = json.optString("extract")
+        if (extract.isBlank()) return null
+        val displayTitle = json.optString("title", topic)
+        val cut = extract.indexOf("\n\n").takeIf { it > 0 } ?: extract.length
+        val first = extract.substring(0, minOf(cut, 700)).trim()
+        return LiveResult("$displayTitle — $first")
+    }
+
+    // -- Weather (Open-Meteo geocoding + forecast, free, no key) ----------------
+
+    private fun weatherLookup(context: android.content.Context, lower: String): LiveResult? {
+        var place = lower
+        val leads = listOf(
+            "what is the weather in", "weather in", "temperature in", "forecast in",
+            "forecast for", "weather", "temperature", "raining in", "is it raining in",
+            "today", "tomorrow"
+        )
+        for (lead in leads) {
+            place = place.removePrefix(lead).trim()
+        }
+        place = place.trim('?').trim()
+        val forecastText: String?
+        val placeName: String
+        val geo = if (place.isNotBlank()) {
+            val geoText = httpGet(
+                "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                    URLEncoder.encode(place, "UTF-8") + "&count=1&language=en&format=json"
+            ) ?: return null
+            val results = runCatching { JSONObject(geoText).optJSONArray("results") }.getOrNull()
+            val first = results?.optJSONObject(0) ?: return null
+            placeName = listOfNotNull(
+                first.optString("name").ifBlank { null },
+                first.optString("country").ifBlank { null }
+            ).joinToString(", ")
+            first.optDouble("latitude") to first.optDouble("longitude")
+        } else {
+            val loc = FeatureStore.cachedLocation(context)
+                ?: kotlinx.coroutines.runBlocking {
+                    GeoWeather.weather(context).getOrNull()?.latLon
+                }
+                ?: return null
+            placeName = "here"
+            loc.lat to loc.lon
+        }
+        val (lat, lon) = geo
+        val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m" +
+            "&hourly=temperature_2m&forecast_days=2&timezone=auto"
+        forecastText = httpGet(url) ?: return null
+        val current = runCatching { JSONObject(forecastText).optJSONObject("current") }.getOrNull()
+            ?: return null
+        val temp = current.optDouble("temperature_2m")
+        val humidity = current.optInt("relative_humidity_2m")
+        val code = current.optInt("weather_code")
+        val wind = current.optDouble("wind_speed_10m")
+        val (condition, label) = GeoWeather.describe(code, true)
+        val fahrenheit = com.supernova.launcher.features.WeatherUnits.fahrenheit(context)
+        val tempText = com.supernova.launcher.features.WeatherUnits.temp(context, temp)
+        val windText = if (fahrenheit) "${(wind * MPH_PER_KMH).toInt()} mph" else "${wind.toInt()} km/h"
+        val answer = "$label in $placeName: $tempText, humidity $humidity%, wind $windText." +
+            if (condition == GeoWeather.Condition.RAIN) " Bring an umbrella." else ""
+        return LiveResult(answer)
+    }
+
+    private const val MPH_PER_KMH = 0.621371
 
     private fun unescapeHtml(text: String): String = text
         .replace("&amp;", "&").replace("&quot;", "\"")
@@ -302,7 +519,7 @@ object LiveLookup {
 
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
-    private const val MAX_POINTS = 60
-    private const val HISTORY_DAYS = 180
+    private const val MAX_POINTS = 120
+    private const val HISTORY_DAYS = 365
     private const val MAX_NEWS = 5
 }

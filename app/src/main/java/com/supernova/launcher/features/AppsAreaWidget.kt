@@ -16,6 +16,7 @@ import android.widget.RemoteViews
 import com.supernova.launcher.R
 import com.supernova.launcher.appGraph
 import com.supernova.launcher.data.LaunchableApp
+import kotlinx.coroutines.launch
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -28,14 +29,31 @@ import kotlin.math.sqrt
 class AppsAreaWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        ids.forEach { id -> render(context, manager, id) }
+        // Off the main thread: rasterizing picked apps' icons touched the
+        // catalog's render lock on the provider's main thread, which
+        // froze slow phones hard enough to lose the add altogether.
+        val pending = runCatching { goAsync() }.getOrNull()
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                ids.forEach { id -> render(context, manager, id) }
+            } finally {
+                pending?.finish()
+            }
+        }
     }
 
     override fun onAppWidgetOptionsChanged(
         context: Context, manager: AppWidgetManager, id: Int, newOptions: Bundle?
     ) {
         super.onAppWidgetOptionsChanged(context, manager, id, newOptions)
-        render(context, manager, id)
+        val pending = runCatching { goAsync() }.getOrNull()
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                render(context, manager, id)
+            } finally {
+                pending?.finish()
+            }
+        }
     }
 
     // A failure in here must never crash the launcher (or leave the widget

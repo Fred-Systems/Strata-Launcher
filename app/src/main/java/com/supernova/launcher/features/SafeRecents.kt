@@ -24,8 +24,8 @@ object SafeRecents {
     private const val MAX_CLEAR_ROUNDS = 40
     private const val MAX_SNAPSHOT = 24
     private const val RELAUNCH_PAUSE_MS = 180L
-    private const val SWIPE_OFF_FRACTION = 0.1f
-    private const val SWIPE_DURATION_MS = 300L
+    private const val SWIPE_OFF_FRACTION = 0.25f
+    private const val SWIPE_DURATION_MS = 120L
     private const val CENTER_FRACTION = 0.5f
     // Bounds-free rounds in a row before giving up: recents screens that
     // expose no clickable cards still dismiss from the centre.
@@ -103,10 +103,14 @@ object SafeRecents {
         val metrics = context.resources.displayMetrics
         if (!SupernovaAccessibilityService.showRecents()) return
         delay(OPEN_WAIT_MS)
-        // Swipe the top card away, then the nextunder it, whether or not
-        // the task nodes report usable bounds: node centres when we have
-        // them, screen-centre points when we don't (some recents screens
-        // expose no clickable cards at all).
+        // Some recents screens offer a "Clear all" button: take it when
+        // it's there. Otherwise fling cards off the top one by one — a
+        // fast fling (short duration) is what dismisses; a slow drag
+        // just moves the card and snaps back.
+        if (clearAllViaButton()) {
+            SupernovaAccessibilityService.goHome()
+            return
+        }
         var emptyStreak = 0
         repeat(MAX_CLEAR_ROUNDS) {
             val bounds = SupernovaAccessibilityService.recentsTaskBounds()
@@ -123,8 +127,16 @@ object SafeRecents {
                 cx, cy, cx, -metrics.heightPixels * SWIPE_OFF_FRACTION, SWIPE_DURATION_MS
             )
             delay(SWIPE_WAIT_MS)
+            if (clearAllViaButton()) return@repeat
         }
         SupernovaAccessibilityService.goHome()
+    }
+
+    private fun clearAllViaButton(): Boolean {
+        for (label in listOf("Clear all", "Close all", "Remove all", "Clear")) {
+            if (SupernovaAccessibilityService.tapText(label)) return true
+        }
+        return false
     }
 
     private fun finishOwnTasks(context: Context) {

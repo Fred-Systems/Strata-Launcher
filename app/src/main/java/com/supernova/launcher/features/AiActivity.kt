@@ -1682,7 +1682,7 @@ class AiActivity : AppCompatActivity() {
             if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
             lifecycleScope.launch(Dispatchers.IO) {
                 AgentActivityLog.beginChat(applicationContext, text)
-                val live = LiveLookup.lookup(text)
+                val live = LiveLookup.lookup(applicationContext, text)
                 withContext(Dispatchers.Main) {
                     setThinking(false)
                     if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
