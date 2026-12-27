@@ -1410,7 +1410,7 @@
     <string name="nova_daily_wallpaper">Change wallpaper daily</string>
     <string name="nova_daily_wallpaper_summary">A fresh weather wallpaper every day</string>
     <string name="nova_habit_dock">Smart dock from habits</string>
-    <string name="nova_habit_dock_summary">The dock fills with the apps you use at this hour on this day. Your own dock is kept and comes back when you turn this off. Off by default.</string>
+    <string name="nova_habit_dock_summary">The dock follows the apps you use at this hour. Off by default.</string>
     <string name="nova_search_sms">Search messages</string>
     <string name="nova_search_sms_summary">Find SMS threads by sender name or words</string>
     <string name="nova_search_files">Search files</string>

@@ -173,6 +173,40 @@ class SupernovaAccessibilityService : AccessibilityService() {
 
         fun showRecents(): Boolean = perform(GLOBAL_ACTION_RECENTS)
 
+        // Bounds of the large clickable task cards in the recents screen,
+        // for swiping them away one by one (Safe Mode's recents clearing).
+        fun recentsTaskBounds(): List<Rect> {
+            val service = instance
+            val root = service?.rootInActiveWindow
+            if (service == null || root == null) return emptyList()
+            val metrics = service.resources.displayMetrics
+            val minW = metrics.widthPixels * RECENTS_CARD_MIN_W_FRACTION
+            val minH = metrics.heightPixels * RECENTS_CARD_MIN_H_FRACTION
+            val out = mutableListOf<Rect>()
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var seen = 0
+            while (queue.isNotEmpty() && seen < CARDS_SCAN_LIMIT) {
+                val node = queue.removeFirst()
+                seen++
+                if (node.isClickable) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (r.width() >= minW && r.height() >= minH) {
+                        out += Rect(r)
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let(queue::addLast)
+                }
+            }
+            return out
+        }
+
+        private const val RECENTS_CARD_MIN_W_FRACTION = 0.35f
+        private const val RECENTS_CARD_MIN_H_FRACTION = 0.25f
+        private const val CARDS_SCAN_LIMIT = 400
+
         fun showQuickSettings(): Boolean = perform(GLOBAL_ACTION_QUICK_SETTINGS)
 
         fun goHome(): Boolean = perform(GLOBAL_ACTION_HOME)

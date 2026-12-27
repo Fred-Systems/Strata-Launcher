@@ -354,21 +354,20 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                 }
             }
         )
-        WeatherHoursCache.set(
-            hourly.take(HOURS_SHOWN).map {
-                WeatherHoursCache.Entry(
-                    time = WeatherUnits.hourLabel(context, it.label),
-                    iconRes = iconFor(it.condition, true),
-                    temp = WeatherUnits.shortTemp(context, it.tempC)
-                )
+        // The flipper pages are built inline (no RemoteViewsService): the
+        // service variant made adds fail outright on some devices. Each
+        // page is four hours; the flipper swipes between them.
+        hourly.take(HOURS_SHOWN).chunked(HOURS_PER_PAGE).forEach { pageHours ->
+            val page = RemoteViews(context.packageName, R.layout.widget_weather_hours_page)
+            pageHours.forEach { hour ->
+                val cell = RemoteViews(context.packageName, R.layout.widget_weather_hour)
+                cell.setTextViewText(R.id.widget_hour_time, WeatherUnits.hourLabel(context, hour.label))
+                cell.setImageViewResource(R.id.widget_hour_icon, iconFor(hour.condition, true))
+                cell.setTextViewText(R.id.widget_hour_temp, WeatherUnits.shortTemp(context, hour.tempC))
+                page.addView(R.id.widget_weather_hours_page_root, cell)
             }
-        )
-        views.setRemoteAdapter(
-            R.id.widget_weather_hours,
-            Intent(context, WeatherHoursService::class.java)
-                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-                .setData(android.net.Uri.parse("weather-hours://$id/${System.currentTimeMillis()}"))
-        )
+            views.addView(R.id.widget_weather_hours, page)
+        }
         return true
     }
 
@@ -410,7 +409,8 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                         // draws the card plate.
                         views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
                     }
-        val flipperReady = fillContent(context, views, id, weather, hourly)
+        runCatching { fillContent(context, views, id, weather, hourly) }
+            .onFailure { com.supernova.launcher.Diagnostics.caught("weather widget hours", it) }
                     applyTextScale(
                         views, context, id,
                         mapOf(
@@ -425,10 +425,28 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                         R.id.widget_weather_root,
                         rootTapIntent(context, WeatherWidgetProvider::class.java)
                     )
-        manager.updateAppWidget(id, views)
-        if (flipperReady) {
-            runCatching { manager.notifyAppWidgetViewDataChanged(id, R.id.widget_weather_hours) }
+        runCatching { manager.updateAppWidget(id, views) }.onFailure { failure ->
+            // Never leave the widget stuck on its placeholder: if the rich
+            // frame would not parcel (binder limit, OEM RemoteViews
+            // quirks), publish a plain one instead.
+            com.supernova.launcher.Diagnostics.caught("weather widget update", failure)
+            runCatching { publishFallback(context, manager, id) }
         }
+    }
+
+    // The plain weather frame: no picture, no flipper — just the texts.
+    // The host plate behind it still rounds the corners.
+    private fun publishFallback(context: Context, manager: AppWidgetManager, id: Int) {
+        val views = RemoteViews(context.packageName, R.layout.widget_weather)
+        views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
+        views.setTextViewText(
+            R.id.widget_weather_temp,
+            if (WeatherUnits.fahrenheit(context)) "--°F" else "--°C"
+        )
+        views.setTextViewText(R.id.widget_weather_body, "Weather")
+        views.setTextViewText(R.id.widget_weather_extra, "")
+        views.setTextViewText(R.id.widget_weather_sun, "")
+        manager.updateAppWidget(id, views)
     }
 
     // The Live background: the current weather wallpaper photo with this
@@ -438,7 +456,10 @@ class WeatherWidgetProvider : AppWidgetProvider() {
     // refreshes while staying one still bitmap for RemoteViews.
     private fun liveBackdropBitmap(context: Context, weather: GeoWeather.Weather): android.graphics.Bitmap? {
         val file = WeatherWallpapers.resolveFile(context, weather.code)
-        val base = WeatherWallpapers.weatherBitmap(context, file, 720, 520) ?: return null
+        // Capped well under the ~1MB binder parcel: a 720x520 ARGB bitmap
+        // alone is ~1.5MB and made the whole update throw (widget stuck
+        // on its placeholder layout).
+        val base = WeatherWallpapers.weatherBitmap(context, file, LIVE_BITMAP_W, LIVE_BITMAP_H) ?: return null
         val mutable = base.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
         if (mutable !== base) base.recycle()
         val canvas = android.graphics.Canvas(mutable)
@@ -571,8 +592,11 @@ class WeatherWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val HOURS_SHOWN = 12
+        const val HOURS_PER_PAGE = 4
         const val MPH_PER_KMH = 0.621371
         const val FULL_BLEND = 100
+        const val LIVE_BITMAP_W = 480
+        const val LIVE_BITMAP_H = 340
 
         fun refreshAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)

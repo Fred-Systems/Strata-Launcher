@@ -97,9 +97,11 @@ class LauncherRepository(private val context: Context) {
     // unlocking stashes Safe Mode's and brings the regular one back. Changes
     // made in one mode never touch the other's layout.
     suspend fun enterSafeModel(allowed: Set<String>) {
+        var swapped = false
         lock.withLock {
             val values = context.supernovaStore.data.first()
-            if (values[StoreKeys.safeModelActive] == true) return
+            if (values[StoreKeys.safeModelActive] == true) return@withLock
+            swapped = true
             val currentRaw = values[StoreKeys.model]
             val storedSafe = values[StoreKeys.safeModel]
             // The built-in Strata apps always belong, whatever the saved
@@ -117,6 +119,14 @@ class LauncherRepository(private val context: Context) {
                 prefs[StoreKeys.safeModel] = safeRaw
                 prefs[StoreKeys.model] = safeRaw
                 prefs[StoreKeys.safeModelActive] = true
+            }
+        }
+        // Recents clearing runs after the swap, only on a real entry.
+        if (swapped && com.supernova.launcher.features.FeatureStore.safeClearRecents(context)) {
+            runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    com.supernova.launcher.features.SafeRecents.onEnter(context)
+                }
             }
         }
     }
@@ -152,9 +162,11 @@ class LauncherRepository(private val context: Context) {
     }
 
     suspend fun exitSafeModel() {
+        var swapped = false
         lock.withLock {
             val values = context.supernovaStore.data.first()
-            if (values[StoreKeys.safeModelActive] != true) return
+            if (values[StoreKeys.safeModelActive] != true) return@withLock
+            swapped = true
             val currentRaw = values[StoreKeys.model]
             val regular = values[StoreKeys.regularModel]
             context.supernovaStore.edit { prefs ->
@@ -165,6 +177,15 @@ class LauncherRepository(private val context: Context) {
                     prefs[StoreKeys.model] = regular
                 }
                 prefs[StoreKeys.safeModelActive] = false
+            }
+        }
+        // Bring the pre-Safe recents back (relaunched fresh), then the
+        // caller lands on the regular home screen.
+        if (swapped && com.supernova.launcher.features.FeatureStore.safeClearRecents(context)) {
+            runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    com.supernova.launcher.features.SafeRecents.onExit(context)
+                }
             }
         }
     }

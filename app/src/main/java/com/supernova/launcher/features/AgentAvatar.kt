@@ -177,8 +177,16 @@ class AgentAvatarView(context: Context, attrs: AttributeSet? = null) : FrameLayo
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // Resolve our own size, then measure the children at it: without
+        // the super call the built-in face and the DiceBear image stay
+        // 0x0 forever — clickable, but blank.
         val defaultPx = (DEFAULT_SIZE_DP * resources.displayMetrics.density).toInt()
-        setMeasuredDimension(resolveSize(defaultPx, widthMeasureSpec), resolveSize(defaultPx, heightMeasureSpec))
+        val wPx = resolveSize(defaultPx, widthMeasureSpec)
+        val hPx = resolveSize(defaultPx, heightMeasureSpec)
+        super.onMeasure(
+            MeasureSpec.makeMeasureSpec(wPx, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(hPx, MeasureSpec.EXACTLY)
+        )
     }
 
     companion object {

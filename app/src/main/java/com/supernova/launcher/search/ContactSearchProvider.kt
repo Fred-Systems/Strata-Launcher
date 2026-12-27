@@ -36,17 +36,90 @@ class ContactSearchProvider(
         val trimmed = query.trim()
         if (trimmed.isEmpty() || !contactsGranted()) return emptyList()
         val withNumbers = withPhoneNumbers()
+        // A number typed in search finds the contacts who own it (the
+        // filter URI matches names only): their cards always carry the
+        // number, so Call/Text show even when contact cards are off.
+        val byNumber = numberMatches(trimmed)
+        val all = (matches(trimmed) + contactsById(byNumber.keys)).distinctBy { it.contactId }
         // Ranked before the cap: the provider's own order says nothing about
         // how well a name matches. Photos and numbers only for the rows shown.
-        return ContactRanking.top(matches(trimmed), trimmed, MAX_RESULTS).map { contact ->
+        return ContactRanking.top(all, trimmed, MAX_RESULTS).map { contact ->
             SearchResult.Contact(
                 contactId = contact.contactId,
                 lookupKey = contact.lookupKey,
                 name = contact.name,
                 photo = circularPhoto(contact.photoUri) ?: LetterTileDrawable(contact.name.first()),
-                phoneNumber = if (withNumbers) firstPhoneNumber(contact.contactId) else null
+                phoneNumber = byNumber[contact.contactId]
+                    ?: if (withNumbers) firstPhoneNumber(contact.contactId) else null
             )
         }
+    }
+
+    private fun isPhoneLike(query: String): Boolean {
+        val allowed = query.all { ch ->
+            ch.isDigit() || ch == '+' || ch == ' ' || ch == '-' || ch == '(' || ch == ')'
+        }
+        return allowed && query.count { it.isDigit() } >= MIN_NUMBER_DIGITS
+    }
+
+    private fun phonesMatching(column: String, digits: String, into: MutableMap<Long, String>) {
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI, projection,
+            "$column LIKE ?", arrayOf("%$digits%"), null
+        )?.use { cursor ->
+            while (cursor.moveToNext() && into.size < MAX_BY_NUMBER) {
+                val id = cursor.getLong(0)
+                val number = cursor.getString(1).orEmpty()
+                if (id > 0 && number.isNotBlank() && id !in into) into[id] = number
+            }
+        }
+    }
+
+    // Contacts whose number contains the typed digits (normalized match,
+    // so formatting — spaces, dashes, country codes — doesn't hide them).
+    private fun numberMatches(query: String): Map<Long, String> {
+        val found = LinkedHashMap<Long, String>()
+        if (isPhoneLike(query)) {
+            val digits = query.filter { it.isDigit() }
+            runLogged("search contacts by number") {
+                for (column in listOf("normalized_number", ContactsContract.CommonDataKinds.Phone.NUMBER)) {
+                    phonesMatching(column, digits, found)
+                }
+            }
+        }
+        return found
+    }
+
+    private fun contactsById(ids: Set<Long>): List<ContactRanking.Candidate> {
+        if (ids.isEmpty()) return emptyList()
+        val candidates = mutableListOf<ContactRanking.Candidate>()
+        runLogged("contacts by number") {
+            val marks = ids.joinToString(",") { "?" }
+            context.contentResolver.query(
+                ContactsContract.Contacts.CONTENT_URI, PROJECTION,
+                "${ContactsContract.Contacts._ID} IN ($marks)", ids.map { it.toString() }.toTypedArray(), null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(COLUMN_NAME)
+                    val lookupKey = cursor.getString(COLUMN_LOOKUP_KEY)
+                    if (name.isNullOrBlank() || lookupKey == null) continue
+                    candidates.add(
+                        ContactRanking.Candidate(
+                            contactId = cursor.getLong(COLUMN_ID),
+                            lookupKey = lookupKey,
+                            name = name,
+                            photoUri = cursor.getString(COLUMN_PHOTO),
+                            starred = cursor.getInt(COLUMN_STARRED) != 0
+                        )
+                    )
+                }
+            }
+        }
+        return candidates
     }
 
     private fun contactsGranted(): Boolean =
@@ -106,6 +179,8 @@ class ContactSearchProvider(
     companion object {
         const val ID = "contacts"
         private const val MAX_RESULTS = 8
+        private const val MAX_BY_NUMBER = 24
+        private const val MIN_NUMBER_DIGITS = 2
 
         private val PROJECTION = arrayOf(
             ContactsContract.Contacts._ID,

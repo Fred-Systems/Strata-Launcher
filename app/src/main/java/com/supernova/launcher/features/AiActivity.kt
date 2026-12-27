@@ -2308,6 +2308,19 @@ class AiActivity : AppCompatActivity() {
         if (failures == 0) status.text = "Tap a face to wear it."
     }
 
+    // Thumbs sized to actually fit the dialog width: four across with
+    // gaps, capped at the usual size and floored so faces stay tappable
+    // on narrow phones (the F21 Pro is 240dp wide — a fixed 64dp thumb
+    // ran off the edge).
+    @Suppress("MagicNumber")
+    private fun diceThumbSizePx(): Int {
+        val density = resources.displayMetrics.density
+        val screenDp = resources.displayMetrics.widthPixels / density
+        val usable = screenDp - DICE_DIALOG_INSET_DP
+        val perThumb = (usable / DICE_GRID_COLS) - DICE_THUMB_GAP_DP
+        return NovaUi.dp(this@AiActivity, perThumb.toInt().coerceIn(DICE_THUMB_MIN_DP, DICE_THUMB_DP))
+    }
+
     // A DiceBear face tile: a neutral placeholder (the style's initial) under
     // the render, so a slow or dead network never shows an empty box. The
     // bitmap is fetched at the shared size so one cache serves every surface.
@@ -2317,7 +2330,7 @@ class AiActivity : AppCompatActivity() {
         onSelect: (DiceBearConfig) -> Unit,
         onFail: (() -> Unit)? = null
     ): View {
-        val sizePx = NovaUi.dp(this@AiActivity, DICE_THUMB_DP)
+        val sizePx = diceThumbSizePx()
         val placeholder = TextView(this).apply {
             layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
             gravity = Gravity.CENTER
@@ -3325,7 +3338,9 @@ class AiActivity : AppCompatActivity() {
         private const val DICE_BATCH_COUNT = 12
         private const val DICE_GRID_COLS = 4
         private const val DICE_THUMB_DP = 64
+        private const val DICE_THUMB_MIN_DP = 40
         private const val DICE_THUMB_GAP_DP = 6
+        private const val DICE_DIALOG_INSET_DP = 48
         private const val AVATAR_CARD_THUMB_DP = 56
 
         private val AVATAR_STYLES = listOf(

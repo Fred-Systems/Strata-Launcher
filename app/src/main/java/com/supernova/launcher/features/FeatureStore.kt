@@ -1015,6 +1015,19 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun safeLocked(context: Context): Boolean = prefs(context).getBoolean("safe_locked", false)
 
     // The feed inside Safe Mode: off unless the admin turns it on in setup.
+    // Clear the system recents on entering Safe Mode (and bring them back
+    // on leaving, relaunched fresh) — see SafeRecents.
+    fun safeClearRecents(context: Context): Boolean =
+        prefs(context).getBoolean("safe_clear_recents", false)
+    fun setSafeClearRecents(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("safe_clear_recents", on).apply()
+
+    fun safeRecentsSnapshot(context: Context): List<String> =
+        prefs(context).getString("safe_recents_snapshot", "").orEmpty()
+            .split(",").filter { it.isNotBlank() }
+    fun setSafeRecentsSnapshot(context: Context, packages: List<String>) =
+        prefs(context).edit().putString("safe_recents_snapshot", packages.joinToString(",")).apply()
+
     fun safeFeedEnabled(context: Context): Boolean =
         prefs(context).getBoolean("safe_feed_enabled", false)
     fun setSafeFeedEnabled(context: Context, enabled: Boolean) =

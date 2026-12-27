@@ -245,6 +245,7 @@ class SafeModeActivity : AppCompatActivity() {
         root.addView(NovaUi.body(this,
             "With this on, tapping Settings while Safe Mode is locked asks for the Safe Mode code first — " +
                 "every visit asks again. Once Settings is open, every setting inside works as usual."))
+        renderRecentsToggle(root)
         // The status-bar route to Settings is only seen while Strata's
         // accessibility service is on; without it that route stays open.
         if (FeatureStore.safeLockSettings(this@SafeModeActivity) &&
@@ -262,6 +263,28 @@ class SafeModeActivity : AppCompatActivity() {
                 }.onFailure { toast("Could not open Accessibility settings.") }
             })
         }
+    }
+
+    // Recents: cleared on entry, brought back (relaunched fresh) on exit.
+    // Needs Usage Access to remember the list; the accessibility service
+    // swipes the thumbnails away.
+    private fun renderRecentsToggle(root: LinearLayout) {
+        val clearRecents = CheckBox(this).apply {
+            text = "Clear recents when entering Safe Mode"
+            isChecked = FeatureStore.safeClearRecents(this@SafeModeActivity)
+            setTextColor(NovaUi.primaryText(this@SafeModeActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setSafeClearRecents(this@SafeModeActivity, checked)
+                if (checked && !SafeRecents.hasUsageAccess(this@SafeModeActivity)) {
+                    explainRecentsPermission()
+                }
+            }
+        }
+        root.addView(clearRecents)
+        root.addView(NovaUi.body(this,
+            "Recents are emptied while Safe Mode is locked. When you leave, the apps that were " +
+                "recent come back (opened fresh — a closed app's place inside it is not kept).", 13f,
+            NovaUi.primaryText(this@SafeModeActivity)))
     }
 
     // Where Safe Mode's search bar shows: home screen, drawer, or both.
@@ -438,6 +461,30 @@ class SafeModeActivity : AppCompatActivity() {
             .putExtra("nova_safe_changed", true)
         startActivity(intent)
         finish()
+    }
+
+    // Shown the first time "clear recents" is ticked without Usage Access:
+    // says exactly what the permission is for and opens its settings page.
+    private fun explainRecentsPermission() {
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(NovaUi.body(this,
+            "To clear recents on entering Safe Mode — and bring them back when you leave — " +
+                "Strata needs Usage Access.\n\n" +
+                "What it lets Strata see: only which apps were in front recently (the recents " +
+                "list), so it can remember them before clearing and reopen them afterwards. " +
+                "It never reads messages, photos, passwords or anything typed.\n\n" +
+                "Clearing itself swipes the recents thumbnails away through Strata's " +
+                "accessibility service. If that service is off, only Strata's own screens " +
+                "are removed and the rest stay.\n\n" +
+                "Restored apps open fresh: an app that was closed loses its place inside it."))
+        var dlg: android.app.Dialog? = null
+        column.addView(NovaUi.button(this, "Open Usage access settings") {
+            dlg?.dismiss()
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            }.onFailure { toast("Could not open Usage access settings.") }
+        })
+        dlg = NovaUi.dialog(this, "Clear recents needs Usage Access", column)
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()

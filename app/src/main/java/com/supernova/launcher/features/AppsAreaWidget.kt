@@ -24,6 +24,7 @@ import kotlin.math.sqrt
 // fit whatever area the widget is dragged to — icons grow and shrink
 // with the area on every resize (onAppWidgetOptionsChanged redraws).
 // The plate behind them is frosted glass.
+@Suppress("TooManyFunctions")
 class AppsAreaWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
@@ -42,10 +43,12 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     // goes to Diagnostics.
     private fun render(context: Context, manager: AppWidgetManager, id: Int) {
         // First pass at full icon quality; if the widget still will not fit
-        // one binder transaction, draw once more with small icons rather
-        // than leave the widget on its stale frame (or blank).
+        // one binder transaction, shrink the icons, and if even that
+        // somehow won't parcel, draw labels only — a tappable grid always
+        // beats a blank widget or a failed add.
         if (runCatching { draw(context, manager, id, smallIcons = false) }.isSuccess) return
-        runCatching { draw(context, manager, id, smallIcons = true) }
+        if (runCatching { draw(context, manager, id, smallIcons = true) }.isSuccess) return
+        runCatching { draw(context, manager, id, smallIcons = true, labelsOnly = true) }
             .onFailure { error ->
                 com.supernova.launcher.Diagnostics.caught("apps area widget", error)
                 runCatching { showOverflowNote(context, manager, id) }
@@ -62,7 +65,13 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         manager.updateAppWidget(id, views)
     }
 
-    private fun draw(context: Context, manager: AppWidgetManager, id: Int, smallIcons: Boolean) {
+    private fun draw(
+        context: Context,
+        manager: AppWidgetManager,
+        id: Int,
+        smallIcons: Boolean,
+        labelsOnly: Boolean = false
+    ) {
         val views = RemoteViews(context.packageName, R.layout.widget_apps_area)
         views.removeAllViews(R.id.widget_apps_area_rows)
         val apps = displayedApps(context, id)
@@ -71,7 +80,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             if (apps.isEmpty()) View.VISIBLE else View.GONE
         )
         if (apps.isNotEmpty()) {
-            drawRows(context, views, apps, id, smallIcons)
+            drawRows(context, views, apps, id, smallIcons, labelsOnly)
         }
         runCatching {
             views.setOnClickPendingIntent(
@@ -90,12 +99,14 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
 
     // The app rows of one update: a square-ish grid for the area's shape,
     // icons at 62% of a cell.
+    @Suppress("LongParameterList")
     private fun drawRows(
         context: Context,
         views: RemoteViews,
         apps: List<CarouselApp>,
         id: Int,
-        smallIcons: Boolean
+        smallIcons: Boolean,
+        labelsOnly: Boolean
     ) {
         val options = runCatching {
             AppWidgetManager.getInstance(context).getAppWidgetOptions(id)
@@ -132,7 +143,12 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
                 (cols - rowApps.size) / 2f
             } else 0f
             if (lastRowPad > 0f) addSpacer(context, row, lastRowPad)
-            rowApps.forEach { app -> row.addView(R.id.widget_apps_area_row_root, appCell(context, app, id, iconPx)) }
+            rowApps.forEach { app ->
+                row.addView(
+                    R.id.widget_apps_area_row_root,
+                    appCell(context, app, id, iconPx, labelsOnly)
+                )
+            }
             if (lastRowPad > 0f) {
                 addSpacer(context, row, (cols - rowApps.size) - lastRowPad)
             }
@@ -141,7 +157,13 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     }
 
     // One app's cell: its label, its icon, and the tap that opens it.
-    private fun appCell(context: Context, app: CarouselApp, id: Int, iconPx: Int): RemoteViews {
+    private fun appCell(
+        context: Context,
+        app: CarouselApp,
+        id: Int,
+        iconPx: Int,
+        labelsOnly: Boolean
+    ): RemoteViews {
         val cell = RemoteViews(context.packageName, R.layout.widget_apps_area_cell)
         val label = runCatching {
             context.packageManager.getActivityInfo(
@@ -149,8 +171,8 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             ).loadLabel(context.packageManager).toString()
         }.getOrDefault(app.packageName)
         cell.setTextViewText(R.id.widget_apps_area_label, label)
-        iconBitmap(context, app, iconPx)?.let {
-            cell.setImageViewBitmap(R.id.widget_apps_area_icon, it)
+        if (!labelsOnly) {
+            cell.setImageViewBitmap(R.id.widget_apps_area_icon, iconBitmap(context, app, iconPx))
         }
         runCatching {
             cell.setOnClickPendingIntent(
@@ -188,10 +210,13 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    private fun iconBitmap(context: Context, app: CarouselApp, sizePx: Int): Bitmap? {
+    private fun iconBitmap(context: Context, app: CarouselApp, sizePx: Int): Bitmap {
         // The home screen's own rendering first — icon pack, themed
         // icons, shape and per-app custom icons included — the raw
-        // package icon only as a fallback.
+        // package icon only as a fallback. Always rasterized into a FRESH
+        // bitmap: the catalog hands out cache-owned drawables whose
+        // bitmaps the cache may recycle under us, which showed up as
+        // cells with a label and no icon.
         val home = runCatching {
             context.appGraph.catalog.iconFor(
                 LaunchableApp(app.packageName, app.className, app.label)
@@ -202,17 +227,42 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
                 ComponentName(app.packageName, app.className)
             )
         }.getOrNull()
-        return drawable?.let { drawable ->
-            if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                Bitmap.createScaledBitmap(drawable.bitmap, sizePx, sizePx, true)
-            } else {
-                Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).also {
-                    val canvas = Canvas(it)
-                    drawable.setBounds(0, 0, canvas.width, canvas.height)
-                    drawable.draw(canvas)
-                }
+        return rasterize(context, drawable, app, sizePx)
+    }
+
+    // A fresh sizePx bitmap of the drawable (or a monogram when there is
+    // no drawable at all), never null: an apps-area cell must always show
+    // something icon-shaped.
+    @Suppress("MagicNumber")
+    private fun rasterize(
+        context: Context,
+        drawable: android.graphics.drawable.Drawable?,
+        app: CarouselApp,
+        sizePx: Int
+    ): Bitmap {
+        val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        if (drawable != null) {
+            runCatching {
+                drawable.setBounds(0, 0, sizePx, sizePx)
+                drawable.draw(canvas)
+                return out
             }
         }
+        // Monogram fallback: the app's initial on an accent disc.
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        val accent = runCatching {
+            androidx.core.content.ContextCompat.getColor(context, com.supernova.launcher.R.color.accent)
+        }.getOrDefault(0xFF7C8CFF.toInt())
+        paint.color = accent
+        canvas.drawCircle(sizePx / 2f, sizePx / 2f, sizePx / 2f, paint)
+        paint.color = android.graphics.Color.WHITE
+        paint.textAlign = android.graphics.Paint.Align.CENTER
+        paint.textSize = sizePx * 0.5f
+        paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+        val letter = app.label.trim().firstOrNull()?.uppercase() ?: "?"
+        canvas.drawText(letter, sizePx / 2f, sizePx / 2f + sizePx * 0.18f, paint)
+        return out
     }
 
     private fun iconCapFor(count: Int, smallIcons: Boolean): Int = when {
