@@ -15,12 +15,13 @@ import com.supernova.launcher.ui.dp
 // one rounded card, the settings gutter in from the sides, with a 4dp inset above its first
 // row and below its last and a hairline between rows from the text line
 // (72dp in on a tiled page, past the icon tiles; 16dp on a section page) to
-// the edge. 24dp separates a card from the next group's label, or from the
+// the edge. 16dp separates a card from the next group's label, or from the
 // card an Accordion heads; the label sits 8dp over its card (its own
 // padding); the Cards page's entries stand 12dp apart, and from the
 // card beside them. Each row draws its
 // own slice of the card, so a card scrolled half off screen still draws
-// right.
+// right. The group gap is 16dp: 24dp read as huge empty space around
+// toggle groups on small phones.
 class SettingsGroupDecoration(context: Context, private val adapter: SettingsAdapter) :
     RecyclerView.ItemDecoration() {
 
@@ -40,7 +41,7 @@ class SettingsGroupDecoration(context: Context, private val adapter: SettingsAda
     private val inset = context.dp(INSET_DP)
     private val groupGap = context.dp(GROUP_GAP_DP)
     // On a tiled page the search bar's own 8dp bottom padding makes up the
-    // rest of the 24dp between it and the first card; a section page's list
+    // rest of the 16dp between it and the first card; a section page's list
     // starts under its toolbar or its preview card.
     private val tiledFirstGap = context.dp(GROUP_GAP_DP - SEARCH_PADDING_DP)
     private val radius = context.dp(CORNER_DP).toFloat()
@@ -124,7 +125,7 @@ class SettingsGroupDecoration(context: Context, private val adapter: SettingsAda
 
     private companion object {
         const val INSET_DP = 4
-        const val GROUP_GAP_DP = 24
+        const val GROUP_GAP_DP = 16
         const val SEARCH_PADDING_DP = 8
         const val CORNER_DP = 20
         const val TILED_DIVIDER_START_DP = 72

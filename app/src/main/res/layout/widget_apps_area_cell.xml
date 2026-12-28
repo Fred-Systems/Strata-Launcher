@@ -10,9 +10,12 @@
     android:orientation="vertical"
     android:padding="3dp">
 
+    <!-- Width is the cross axis here (vertical parent): 0dp without a
+         width weight measured the icon at 0px wide — invisible icons
+         over visible labels. match_parent + fitCenter centres it. -->
     <ImageView
         android:id="@+id/widget_apps_area_icon"
-        android:layout_width="0dp"
+        android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
         android:scaleType="fitCenter" />

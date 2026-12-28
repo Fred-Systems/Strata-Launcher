@@ -110,8 +110,25 @@ class AiActivity : AppCompatActivity() {
     // always ready before any callback can fire.
     private lateinit var projectionLauncher: androidx.activity.result.ActivityResultLauncher<Intent>
 
+    // adjustResize keeps the composer (and the newest messages) right
+    // above the keyboard; adjustPan is the older behaviour, kept as the
+    // AI-settings opt-out. The flag is inverted (pan = on) so the absent
+    // default is the resize behaviour.
+    private fun applyComposerKeyboardMode() {
+        val mode = if (FeatureStore.rawFlag(this, "ai_composer_pan")) {
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+        } else {
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+        window.setSoftInputMode(mode)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The message box rides above the keyboard by default (the
+        // manifest's adjustResize); the AI settings checkbox can switch
+        // the chat back to panning instead.
+        applyComposerKeyboardMode()
         AgentActivityLog.attach(applicationContext)
         projectionLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
@@ -1506,6 +1523,13 @@ class AiActivity : AppCompatActivity() {
                     setTextIsSelectable(true)
                 }
                 bubble.addView(codeView)
+                // Code the AI wrote as a web page can be tried right here:
+                // a Preview button opens it in a WebView dialog.
+                if (looksLikeHtml(code)) {
+                    bubble.addView(NovaUi.smallButton(this, "Preview") {
+                        showHtmlPreview(code)
+                    })
+                }
             } else if (part.isNotBlank()) {
                 addTextWithImages(bubble, part.trim())
             }
@@ -1536,6 +1560,49 @@ class AiActivity : AppCompatActivity() {
             }
             column.addView(scroll)
         }
+    }
+
+    // A code block that is a web page (or a page fragment): worth a
+    // Preview button so the user can try it without leaving the chat.
+    private fun looksLikeHtml(code: String): Boolean {
+        val lower = code.trim().lowercase()
+        if (!lower.startsWith("<") || !lower.contains(">")) return false
+        return HTML_MARKERS.any { it in lower }
+    }
+
+    // The Preview dialog: the HTML as written, JavaScript on, in a
+    // phone-sized sheet. Built directly (not NovaUi.dialog, whose
+    // ScrollView would fight the WebView's own scrolling).
+    private fun showHtmlPreview(code: String) {
+        val webView = android.webkit.WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            loadDataWithBaseURL(null, code, "text/html", "UTF-8", null)
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_nova_dialog)
+            addView(NovaUi.title(this@AiActivity, "Preview").apply {
+                setPadding(
+                    NovaUi.dp(this@AiActivity, 16), NovaUi.dp(this@AiActivity, 12),
+                    0, NovaUi.dp(this@AiActivity, 8)
+                )
+            })
+            addView(webView, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            ))
+        }
+        val previewDialog = android.app.Dialog(this)
+        previewDialog.setContentView(column)
+        previewDialog.setOnDismissListener {
+            runCatching { webView.destroy() }
+        }
+        val metrics = resources.displayMetrics
+        previewDialog.window?.setLayout(
+            metrics.widthPixels - NovaUi.dp(this, 24),
+            (metrics.heightPixels * PREVIEW_HEIGHT_FRACTION).toInt()
+        )
+        previewDialog.show()
     }
 
     private fun isImageUrl(url: String): Boolean {
@@ -3114,6 +3181,19 @@ class AiActivity : AppCompatActivity() {
         column.addView(autoSpeak)
         column.addView(NovaUi.body(this,
             "Off: tap the speaker button under a reply (or Listen in its menu) to hear it read out.", 13f))
+        val composerAboveKeyboard = CheckBox(this).apply {
+            text = "Keep the message box above the keyboard"
+            isChecked = !FeatureStore.rawFlag(this@AiActivity, "ai_composer_pan")
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setRawFlag(this@AiActivity, "ai_composer_pan", !checked)
+                applyComposerKeyboardMode()
+            }
+        }
+        column.addView(composerAboveKeyboard)
+        column.addView(NovaUi.body(this,
+            "On (the default): while you type, the message box sits right above the keyboard. " +
+                "Off: the whole screen pans up instead.", 13f))
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -3746,6 +3826,10 @@ class AiActivity : AppCompatActivity() {
         // Most avatar preview cards one reply may offer.
         private const val MAX_AVATAR_CARDS = 4
         private const val LISTEN_BUTTON_DP = 30
+        private const val PREVIEW_HEIGHT_FRACTION = 0.78f
+        private val HTML_MARKERS = listOf(
+            "<!doctype", "<html", "<body", "<div", "<p>", "<p ", "<button", "<section"
+        )
         private const val LEVEL_POLL_MS = 120L
         // The DiceBear suggestion grid: how many faces per batch/row, and
         // the render size a thumbnail is fetched at.

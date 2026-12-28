@@ -7,9 +7,9 @@
     android:layout_height="wrap_content"
     android:foreground="?attr/selectableItemBackground"
     android:gravity="center_vertical"
-    android:minHeight="56dp"
+    android:minHeight="48dp"
     android:orientation="horizontal"
-    android:paddingVertical="@dimen/space_sm"
+    android:paddingVertical="@dimen/space_xs"
     android:paddingStart="@dimen/space_md"
     android:paddingEnd="@dimen/space_xs">
 

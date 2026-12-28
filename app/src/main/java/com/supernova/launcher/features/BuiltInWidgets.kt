@@ -363,7 +363,17 @@ class WeatherWidgetProvider : AppWidgetProvider() {
         val offset = FeatureStore.weatherHoursOffset(context, id)
         val slice = hourly.drop(offset).take(PLAIN_HOURS).ifEmpty { hourly.take(PLAIN_HOURS) }
         slice.forEach { hour ->
-            views.addView(R.id.widget_weather_hours, hourCell(context, hour))
+            val cell = hourCell(context, hour)
+            // The strip container takes no text size; each cell's own
+            // labels do (12sp in widget_weather_hour).
+            applyTextScale(
+                cell, context, id,
+                mapOf(
+                    R.id.widget_hour_time to 12f,
+                    R.id.widget_hour_temp to 12f
+                )
+            )
+            views.addView(R.id.widget_weather_hours, cell)
         }
         return true
     }
@@ -402,12 +412,16 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                     }
         runCatching { fillContent(context, views, id, weather, hourly) }
             .onFailure { com.supernova.launcher.Diagnostics.caught("weather widget hours", it) }
+                    // The hours strip's own container is a LinearLayout, not
+                    // a TextView: setTextViewTextSize on it throws at apply
+                    // time and the host swaps in its error view — the
+                    // "couldn't add widget" blank after a text-size change.
+                    // The hour cells carry the scale instead (fillContent).
                     applyTextScale(
                         views, context, id,
                         mapOf(
                             R.id.widget_weather_temp to 36f,
                             R.id.widget_weather_body to 14f,
-                            R.id.widget_weather_hours to 12f,
                             R.id.widget_weather_sun to 12f,
                             R.id.widget_weather_extra to 12f
                         )

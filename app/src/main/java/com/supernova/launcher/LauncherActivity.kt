@@ -627,20 +627,24 @@ class LauncherActivity :
                 this, "The card behind the widget's content. Picture backgrounds keep their look.", 13f
             )
         )
-        addColorSwatches(column, widgetId)
+        val isWeather = item.widgetProvider?.endsWith("WeatherWidgetProvider") == true
+        // The hex box is created up front (added below) so the chart can
+        // keep it in sync while dragging.
+        val custom = com.supernova.launcher.features.NovaUi.input(
+            this, getString(R.string.widget_background_custom_hint)
+        )
+        addWidgetColorChart(column, widgetId, isWeather, custom)
+        addColorSwatches(column, widgetId, isWeather)
         column.addView(
             com.supernova.launcher.features.NovaUi.smallButton(
                 this, getString(R.string.widget_background_default)
             ) {
-                applyWidgetBg(widgetId, null)
+                applyWidgetBg(widgetId, null, isWeather)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(12) }
             }
-        )
-        val custom = com.supernova.launcher.features.NovaUi.input(
-            this, getString(R.string.widget_background_custom_hint)
         )
         column.addView(custom)
         column.addView(
@@ -649,7 +653,7 @@ class LauncherActivity :
             ) {
                 val parsed = parseHexColor(custom.text.toString())
                 if (parsed != null) {
-                    applyWidgetBg(widgetId, parsed)
+                    applyWidgetBg(widgetId, parsed, isWeather)
                 } else {
                     Toast.makeText(
                         this, getString(R.string.widget_background_custom_hint), Toast.LENGTH_SHORT
@@ -660,6 +664,33 @@ class LauncherActivity :
         com.supernova.launcher.features.NovaUi.dialog(
             this, getString(R.string.widget_background_color), column
         )
+    }
+
+    // The colour chart in the Background colour dialog: drag the dot to
+    // the exact colour. Dragging only previews (the hex box follows);
+    // letting go applies it. On the weather widget a chosen colour
+    // overrules the standard card (applyWidgetBg returns it to standard).
+    @Suppress("MagicNumber")
+    private fun addWidgetColorChart(
+        column: LinearLayout, widgetId: Int, isWeather: Boolean, hexInput: android.widget.EditText
+    ) {
+        val current = com.supernova.launcher.features.FeatureStore
+            .widgetBgColor(this, widgetId) ?: 0xFF1A1C22.toInt()
+        val picker = com.supernova.launcher.ui.ColorPickerView(this, current)
+        picker.onPreview = { previewColor ->
+            hexInput.setText(
+                String.format(java.util.Locale.US, "#%06X", 0xFFFFFF and previewColor)
+            )
+        }
+        picker.onCommit = { picked -> applyWidgetBg(widgetId, picked, isWeather) }
+        column.addView(
+            com.supernova.launcher.features.NovaUi.body(
+                this, "Drag the dot on the chart to the exact colour; letting go applies it.", 13f
+            )
+        )
+        column.addView(picker, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
     }
 
     @Suppress("MagicNumber")
@@ -675,14 +706,38 @@ class LauncherActivity :
     }
 
     @Suppress("MagicNumber")
-    private fun applyWidgetBg(widgetId: Int, color: Int?) {
+    private fun applyWidgetBg(widgetId: Int, color: Int?, isWeather: Boolean = false) {
         com.supernova.launcher.features.FeatureStore.setWidgetBgColor(this, widgetId, color)
+        if (isWeather && color != null) {
+            // A chosen colour overrules the weather widget's standard
+            // card: standard mode is the one whose host plate — drawn in
+            // this colour — shows, while the picture modes paint over
+            // any plate. So picking a colour returns the widget to
+            // standard, recoloured, and the new frame hides the picture
+            // background. Picking one of the three weather backgrounds
+            // in its menu clears the colour again.
+            com.supernova.launcher.features.FeatureStore
+                .setWeatherWidgetMode(this, widgetId, 0)
+            sendBroadcast(
+                Intent(android.appwidget.AppWidgetManager.ACTION_APPWIDGET_UPDATE)
+                    .setComponent(
+                        ComponentName(
+                            this,
+                            com.supernova.launcher.features.WeatherWidgetProvider::class.java
+                        )
+                    )
+                    .putExtra(
+                        android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_IDS,
+                        intArrayOf(widgetId)
+                    )
+            )
+        }
         widgets.refreshWidgetCorners()
         Toast.makeText(this, R.string.widget_color_set, Toast.LENGTH_SHORT).show()
     }
 
     @Suppress("MagicNumber")
-    private fun addColorSwatches(column: LinearLayout, widgetId: Int) {
+    private fun addColorSwatches(column: LinearLayout, widgetId: Int, isWeather: Boolean = false) {
         val swatchesPerRow = 5
         val swatches = listOf(
             0xFF1C1C1E.toInt(), 0xFF2C2C2E.toInt(), 0xFF3A3A3C.toInt(), 0xFF111827.toInt(),
@@ -699,12 +754,14 @@ class LauncherActivity :
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(8) })
             }
-            row?.addView(colorSwatchView(color, widgetId, index % swatchesPerRow != 0))
+            row?.addView(colorSwatchView(color, widgetId, index % swatchesPerRow != 0, isWeather))
         }
     }
 
     @Suppress("MagicNumber")
-    private fun colorSwatchView(color: Int, widgetId: Int, addStartMargin: Boolean): View {
+    private fun colorSwatchView(
+        color: Int, widgetId: Int, addStartMargin: Boolean, isWeather: Boolean = false
+    ): View {
         val swatch = View(this).apply {
             background = android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.OVAL
@@ -715,7 +772,7 @@ class LauncherActivity :
                 if (addStartMargin) marginStart = dp(10)
             }
             isClickable = true
-            setOnClickListener { applyWidgetBg(widgetId, color) }
+            setOnClickListener { applyWidgetBg(widgetId, color, isWeather) }
         }
         return swatch
     }
@@ -5032,8 +5089,10 @@ class LauncherActivity :
                         val weatherWidgetId = item.appWidgetId!!
                         val modeNow = com.supernova.launcher.features.FeatureStore
                             .weatherWidgetMode(this, weatherWidgetId)
+                        val customNow = com.supernova.launcher.features.FeatureStore
+                            .widgetBgColor(this, weatherWidgetId)
                         val modeLabel = when (modeNow) {
-                            0 -> "Standard"
+                            0 -> if (customNow != null) "Custom color" else "Standard"
                             2 -> "Live weather"
                             else -> "Weather picture"
                         }
@@ -5048,6 +5107,11 @@ class LauncherActivity :
                             ) { which ->
                                 com.supernova.launcher.features.FeatureStore
                                     .setWeatherWidgetMode(this, weatherWidgetId, modes[which].first)
+                                // One of the three weather backgrounds takes
+                                // over again: a custom colour overruled the
+                                // standard card only until now.
+                                com.supernova.launcher.features.FeatureStore
+                                    .setWidgetBgColor(this, weatherWidgetId, null)
                                 sendBroadcast(
                                     Intent(android.appwidget.AppWidgetManager.ACTION_APPWIDGET_UPDATE)
                                         .setComponent(

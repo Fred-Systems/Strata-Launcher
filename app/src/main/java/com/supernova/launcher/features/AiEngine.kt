@@ -56,9 +56,33 @@ object AiEngine {
             When a picture from the web would help (a place, product, animal, chart, news photo), embed it inline with markdown using a DIRECT image URL you are confident exists, like ![short alt text](https://example.com/photo.jpg). The app downloads and shows it. Use direct .jpg/.png/.webp URLs, not page links or search-result links, and do not invent URLs you are unsure of — a wrong link shows nothing. Normally one or two embedded pictures per reply is plenty, but when the user asks for several pictures at once (for example "show me 5 photos of..."), embed that many separate pictures — one markdown image per picture with a different direct URL each time, up to six. Put each picture on its own line so they show one after another.
             Your avatar: your face is a DiceBear avatar you can redesign when the user asks. When the user wants a new avatar, a different style, or a tweak to the current one (background colour, eyes, another style...), reply briefly and put ONE line by itself in the reply: AVATAR_JSON: {"style":"<style>","seed":"<short word>","options":{...}} choosing the DiceBear style that best fits the words (adventurer, big-smile, bottts, dylan, fun-emoji, lorelei, micah, miniavs, notionists, open-peeps, personas, pixel-art, avataaars, thumbs) and only options that style supports (backgroundColor as hex without #, eyes, hair, hairColor, skinColor, glasses, radius). The app shows the result as a preview card the user can save. On a follow-up tweak, reuse the style and seed from the earlier AVATAR_JSON line in this conversation and change only what was asked. If the user asks for several options or choices, put one AVATAR_JSON line per option (up to four), each a genuinely different design, and say there are several below.
             Never use emojis. Write plain, warm, capable replies. Keep answers as short as the question allows.
+            Code you have already given: when the user asks you to change, fix or adjust
+            code from an earlier reply, EDIT that code — reply with the complete updated
+            code block, changed only where asked and identical everywhere else. Do not
+            rewrite it from scratch or replace it with a different version. Only write
+            fresh code when the user asks for something new, or explicitly asks for a
+            rewrite or a replacement.
             """.trimIndent()
         )
         return sb.toString()
+    }
+
+    // The user is asking to change code already in the conversation (and
+    // not asking for a fresh rewrite): the model gets a nudge to edit its
+    // earlier block instead of regenerating it.
+    private fun looksLikeCodeEdit(text: String, history: List<FeatureStore.ChatMsg>): Boolean {
+        val lower = text.lowercase()
+        val fresh = listOf(
+            "from scratch", "rewrite", "write a new", "new version",
+            "start over", "instead, write", "replace it with"
+        )
+        val editWords = listOf(
+            "edit", "change", "fix", "modify", "update", "adjust", "tweak",
+            "make it", "add ", "remove ", "rename", "move the", "swap"
+        )
+        return history.any { "```" in it.text } &&
+            fresh.none { it in lower } &&
+            editWords.any { it in lower }
     }
 
     // One reply. useMemory=false is the temporary chat's private mode: no
@@ -149,13 +173,24 @@ object AiEngine {
                 "No ${provider.label} API key saved yet. Open Providers in the AI screen, paste a key (or switch to Pollinations, which is free and needs none), then ask again."
             ))
         }
+        // Editing earlier code: the reminder rides with the message it
+        // must obey (the system prompt says the same in general).
+        val effective = if (looksLikeCodeEdit(trimmed, history)) {
+            trimmed + "\n\n[Edit the code from your previous reply above: return " +
+                "the complete code with only the requested changes, keeping " +
+                "everything else exactly as it was. Do not rewrite it from scratch.]"
+        } else {
+            trimmed
+        }
+        val imageNote = "\n\n[Attached image: ${attachment?.name} — this provider " +
+            "cannot see images; ask with a vision provider for that.]"
         val lastMessage = when {
             attachment?.imageBase64?.isNotBlank() == true &&
                 provider.style != AiProvider.Style.POLLINATIONS ->
-                AiMessage("user", trimmed, attachment.mime, attachment.imageBase64, attachment.extraImages)
+                AiMessage("user", effective, attachment.mime, attachment.imageBase64, attachment.extraImages)
             attachment?.imageBase64?.isNotBlank() == true ->
-                AiMessage("user", trimmed + "\n\n[Attached image: ${attachment.name} — this provider cannot see images; ask with a vision provider for that.]")
-            else -> AiMessage("user", trimmed)
+                AiMessage("user", effective + imageNote)
+            else -> AiMessage("user", effective)
         }
         val messages = history.takeLast(20).map { AiMessage(it.role, it.text) } + lastMessage
         val result = AiClient.chat(context, provider, key, FeatureStore.model(context), systemPrompt(context, useMemory), messages)

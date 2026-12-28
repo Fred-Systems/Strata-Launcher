@@ -237,19 +237,23 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         // since the icon-look change): rasterize, check for visible
         // pixels, and fall through to the raw package icon, then a
         // monogram. Always a FRESH bitmap, never a cache-owned one.
+        // Each stage is guarded on its own: one app whose icon drawable
+        // throws while drawing must fall through to the next stage, not
+        // fail the whole widget update (which the retry ladder above
+        // would answer with a labels-only grid).
         val home = runCatching {
             context.appGraph.catalog.iconFor(
                 LaunchableApp(app.packageName, app.className, app.label)
             )
         }.getOrNull()
-        val fromHome = home?.let { rasterizeDrawable(it, sizePx) }
+        val fromHome = home?.let { runCatching { rasterizeDrawable(it, sizePx) }.getOrNull() }
         if (fromHome != null && hasVisiblePixel(fromHome)) return fromHome
         val raw = runCatching {
             context.packageManager.getActivityIcon(
                 ComponentName(app.packageName, app.className)
             )
         }.getOrNull()
-        val fromRaw = raw?.let { rasterizeDrawable(it, sizePx) }
+        val fromRaw = raw?.let { runCatching { rasterizeDrawable(it, sizePx) }.getOrNull() }
         if (fromRaw != null && hasVisiblePixel(fromRaw)) return fromRaw
         return monogram(context, app, sizePx)
     }

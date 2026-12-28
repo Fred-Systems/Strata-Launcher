@@ -310,7 +310,8 @@
             android:exported="false"
             android:label="Strata AI"
             android:launchMode="singleTop"
-            android:taskAffinity="${applicationId}.ai" />
+            android:taskAffinity="${applicationId}.ai"
+            android:windowSoftInputMode="adjustResize" />
 
         <activity-alias
             android:name=".features.AiLauncherAlias"
