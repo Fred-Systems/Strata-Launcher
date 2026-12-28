@@ -87,6 +87,14 @@ class AiActivity : AppCompatActivity() {
     private lateinit var liveImage: ImageView
     private lateinit var thinkingButton: android.widget.TextView
     private lateinit var headerThinkingChip: android.widget.TextView
+    private lateinit var voiceBar: LinearLayout
+    private lateinit var voiceWave: VoiceWaveView
+    private lateinit var voiceTranscript: TextView
+    private var voiceSession: com.supernova.launcher.ui.VoiceInput.Session? = null
+    private var activeVoicePlan: com.supernova.launcher.ui.VoiceInput.Plan? = null
+    private var sendAfterVoice: Boolean = false
+    private val voiceHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var levelPoller: Runnable? = null
     private lateinit var thinkingPanel: LinearLayout
     private lateinit var thinkingStatusChip: TextView
     private lateinit var thinkingTaskView: TextView
@@ -320,6 +328,10 @@ class AiActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         thinkingTicker?.let { thinkingHandler.removeCallbacks(it) }
+        levelPoller?.let { voiceHandler.removeCallbacks(it) }
+        voiceSession?.stop()
+        voiceSession = null
+        com.supernova.launcher.ui.VoiceInput.stopRecording()
         AgentOverlay.hide()
         AgentStopButton.hide()
         if (recorder.isRecording) recorder.stopAndSave(this)
@@ -604,18 +616,62 @@ class AiActivity : AppCompatActivity() {
         }
         attachRow = NovaUi.row(this).apply { visibility = View.GONE }
         root.addView(attachRow)
+        voiceBar = NovaUi.row(this).apply {
+            visibility = View.GONE
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(NovaUi.dp(this@AiActivity, 14), NovaUi.dp(this@AiActivity, 6),
+                NovaUi.dp(this@AiActivity, 14), NovaUi.dp(this@AiActivity, 6))
+        }
+        voiceWave = VoiceWaveView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                NovaUi.dp(this@AiActivity, 120), NovaUi.dp(this@AiActivity, 36)
+            )
+        }
+        voiceBar.addView(voiceWave)
+        voiceTranscript = TextView(this).apply {
+            textSize = 13f
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        voiceBar.addView(voiceTranscript, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = NovaUi.dp(this@AiActivity, 10) })
+        root.addView(voiceBar)
         inputRow.addView(NovaUi.iconButton(this, R.drawable.ic_nova_attach, "Attach a file") {
             safeAction("Attach") { pickAttachment() }
         })
-        voiceButton = NovaUi.iconButton(this, R.drawable.ic_mic, "Voice typing",
+        voiceButton = NovaUi.iconButton(this, R.drawable.ic_mic, "Hold to talk",
             primary = false
         ) {
             safeAction("Voice") { startVoiceTyping() }
+        }.apply {
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        beginVoicePress()
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        endVoicePress()
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
         inputRow.addView(voiceButton)
         inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         inputRow.addView(NovaUi.iconButton(this, R.drawable.ic_nova_send, "Send", primary = true) {
-            safeAction("Send") { sendText(input.text.toString()) }
+            safeAction("Send") {
+                if (voiceActive()) {
+                    sendAfterVoice = true
+                    endVoicePress()
+                } else {
+                    sendText(input.text.toString())
+                }
+            }
         })
         applyVoiceButtonVisibility()
         // Pinned stop for a running agent task, visible only while it runs.
@@ -1059,6 +1115,127 @@ class AiActivity : AppCompatActivity() {
         mergeSpoken(spoken)
     }
 
+    private fun voiceActive(): Boolean =
+        voiceSession != null || com.supernova.launcher.ui.VoiceInput.isRecording
+
+    private fun showVoiceBar() {
+        if (::voiceBar.isInitialized) {
+            voiceWave.clear()
+            voiceTranscript.text = ""
+            voiceBar.visibility = View.VISIBLE
+        }
+    }
+
+    private fun hideVoiceBar() {
+        levelPoller?.let { voiceHandler.removeCallbacks(it) }
+        levelPoller = null
+        if (::voiceBar.isInitialized) voiceBar.visibility = View.GONE
+    }
+
+    // Finger down on the mic: start listening/recording with the waveform
+    // and live transcript showing. Finger up (or Send) finishes it.
+    private fun beginVoicePress() {
+        if (voiceActive()) return
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            voicePermission.launch(android.Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        val plan = com.supernova.launcher.ui.VoiceInput.plan(this)
+        activeVoicePlan = plan
+        when (plan) {
+            com.supernova.launcher.ui.VoiceInput.Plan.RECOGNIZER -> launchSpeech()
+            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE -> startOnDevicePress()
+            com.supernova.launcher.ui.VoiceInput.Plan.RECORD -> startRecordPress()
+        }
+    }
+
+    private fun startOnDevicePress() {
+        showVoiceBar()
+        voiceSession = com.supernova.launcher.ui.VoiceInput.listenOnDevice(
+            this,
+            onText = { spoken ->
+                voiceSession = null
+                activeVoicePlan = null
+                hideVoiceBar()
+                mergeSpoken(spoken)
+                if (sendAfterVoice) {
+                    sendAfterVoice = false
+                    sendText(input.text.toString())
+                }
+            },
+            onPartial = { partial ->
+                if (::voiceTranscript.isInitialized) voiceTranscript.text = partial
+            },
+            onLevel = { level ->
+                if (::voiceWave.isInitialized) voiceWave.pushLevel(level)
+            },
+            onError = {
+                voiceSession = null
+                hideVoiceBar()
+                fallbackVoice()
+            }
+        )
+        if (voiceSession == null && activeVoicePlan != null) {
+            // listenOnDevice already reported the error (and fallback ran).
+            activeVoicePlan = null
+        }
+    }
+
+    private fun startRecordPress() {
+        if (com.supernova.launcher.ui.VoiceInput.startRecord(this)) {
+            showVoiceBar()
+            if (::voiceTranscript.isInitialized) {
+                voiceTranscript.text = "Recording…"
+            }
+            startLevelPoller()
+        } else {
+            activeVoicePlan = null
+            toast("Couldn't start recording.")
+        }
+    }
+
+    private fun startLevelPoller() {
+        levelPoller?.let { voiceHandler.removeCallbacks(it) }
+        val poller = object : Runnable {
+            override fun run() {
+                if (!com.supernova.launcher.ui.VoiceInput.isRecording) return
+                if (::voiceWave.isInitialized) {
+                    voiceWave.pushLevel(com.supernova.launcher.ui.VoiceInput.currentLevel())
+                }
+                voiceHandler.postDelayed(this, LEVEL_POLL_MS)
+            }
+        }
+        levelPoller = poller
+        voiceHandler.postDelayed(poller, LEVEL_POLL_MS)
+    }
+
+    // Finger up (or Send while talking): finish the press. Recognizer-intent
+    // mode already handed the mic to the system UI; nothing to stop.
+    private fun endVoicePress() {
+        when (activeVoicePlan) {
+            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE -> {
+                voiceSession?.stop()
+            }
+            com.supernova.launcher.ui.VoiceInput.Plan.RECORD -> {
+                val file = com.supernova.launcher.ui.VoiceInput.stopRecord()
+                levelPoller?.let { voiceHandler.removeCallbacks(it) }
+                levelPoller = null
+                hideVoiceBar()
+                activeVoicePlan = null
+                if (file != null) attachRecording(file)
+                if (sendAfterVoice) {
+                    sendAfterVoice = false
+                    sendText(input.text.toString())
+                }
+            }
+            else -> {
+                activeVoicePlan = null
+            }
+        }
+    }
+
     private fun startVoiceTyping() {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1069,12 +1246,10 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    // Tap/click entry (permission already handled by the caller): the same
+    // press lifecycle the touch hold uses.
     private fun beginVoice() {
-        when (com.supernova.launcher.ui.VoiceInput.plan(this)) {
-            com.supernova.launcher.ui.VoiceInput.Plan.RECOGNIZER -> launchSpeech()
-            com.supernova.launcher.ui.VoiceInput.Plan.ON_DEVICE -> listenOnDeviceVoice()
-            com.supernova.launcher.ui.VoiceInput.Plan.RECORD -> toggleRecordChat()
-        }
+        beginVoicePress()
     }
 
     // The recognizer intent couldn't even be launched (no app handles it on
@@ -1775,7 +1950,7 @@ class AiActivity : AppCompatActivity() {
 
     private fun sendText(raw: String) {
         val text = raw.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() && pendingAttachment == null) return
         input.text = null
         val mode = if (inputMode == InputMode.AUTO) {
             if (looksLikeTask(text)) InputMode.AGENT else InputMode.CHAT
@@ -3453,10 +3628,24 @@ class AiActivity : AppCompatActivity() {
                 val prefs = graph.preferences.snapshot()
                 val topicText = topic.text.toString().trim().ifBlank { prefs.aiFeedTopic }
                 val words = length.text.toString().toIntOrNull() ?: prefs.aiFeedLengthWords
-                val interests = FeatureStore.memory(this@AiActivity).joinToString("; ")
+                val memory = FeatureStore.memory(this@AiActivity)
+                val interests = memory.joinToString("; ")
+                // Today's real stories for the user's interests, so the post
+                // is written about something that actually happened.
+                val digest = LiveLookup.newsDigest(
+                    memory.take(3).ifEmpty { listOf(topicText.ifBlank { "top stories" }) }
+                )
                 val prompt = buildString {
                     append("Write one feed post of about ").append(words.coerceIn(40, 1200))
                     append(" words, focused on current news from around the world today, chosen and framed for this user. Topic: ").append(topicText.ifBlank { "the user's interests (${interests.ifBlank { "technology and the world today" }}) and what is happening in the world right now" }).append("\n")
+                    if (digest.isNotBlank()) {
+                        append("These are real stories from today (title (source): snippet). ")
+                        append("Write the post about the single most newsworthy one that fits the ")
+                        append("user's interests, grounded in what these articles say — do not invent ")
+                        append("events or details:\n")
+                        append(digest)
+                        append("\n")
+                    }
                     append("Reply in exactly this format:\nTITLE: <one line title>\nBODY: <the post>\nIMAGE_URL: <a direct URL of an image from the internet that fits the post, or blank if you do not know one>\nIMAGE: <one line describing an image that fits the post>")
                 }
                 val raw = AiEngine.askOnce(this@AiActivity, prompt).getOrElse {
@@ -3557,6 +3746,7 @@ class AiActivity : AppCompatActivity() {
         // Most avatar preview cards one reply may offer.
         private const val MAX_AVATAR_CARDS = 4
         private const val LISTEN_BUTTON_DP = 30
+        private const val LEVEL_POLL_MS = 120L
         // The DiceBear suggestion grid: how many faces per batch/row, and
         // the render size a thumbnail is fetched at.
         private const val DICE_BATCH_COUNT = 12

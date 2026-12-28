@@ -312,14 +312,12 @@ class WeatherWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    @Suppress("LongParameterList")
     private fun fillContent(
         context: Context,
         views: RemoteViews,
         id: Int,
         weather: GeoWeather.Weather?,
-        hourly: List<GeoWeather.HourPoint>,
-        flipper: Boolean = true
+        hourly: List<GeoWeather.HourPoint>
     ): Boolean {
         if (weather == null) {
             views.setTextViewText(
@@ -359,17 +357,13 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                 }
             }
         )
-        if (flipper) {
-            // One hour per flipper page, added directly (no page level in
-            // between): the shallowest RemoteViews tree that still swipes.
-            hourly.take(HOURS_SHOWN).forEach { hour ->
-                views.addView(R.id.widget_weather_hours, flipCell(context, hour))
-            }
-        } else {
-            // Plain strip: the ROM-proof fallback frame.
-            hourly.take(PLAIN_HOURS).forEach { hour ->
-                views.addView(R.id.widget_weather_hours, hourCell(context, hour))
-            }
+        // The hours strip, paged by tapping it (the strip's own click
+        // cycles the offset in onReceive): plain cells added directly,
+        // the shallowest tree that works on every ROM's RemoteViews.
+        val offset = FeatureStore.weatherHoursOffset(context, id)
+        val slice = hourly.drop(offset).take(PLAIN_HOURS).ifEmpty { hourly.take(PLAIN_HOURS) }
+        slice.forEach { hour ->
+            views.addView(R.id.widget_weather_hours, hourCell(context, hour))
         }
         return true
     }
@@ -381,7 +375,7 @@ class WeatherWidgetProvider : AppWidgetProvider() {
         weather: GeoWeather.Weather?,
         hourly: List<GeoWeather.HourPoint>
     ) {
-        val views = RemoteViews(context.packageName, R.layout.widget_weather)
+        val views = RemoteViews(context.packageName, R.layout.widget_weather_plain)
                     // Background mode (the widget's menu): 0 standard card,
                     // 1 the weather picture, 2 the live weather photo with
                     // the current weather drawn over it. The standard card is
@@ -389,24 +383,18 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                     // optional custom color; picture modes fill the widget
                     // edge-to-edge and the host clips them to the same radius.
                     val bgMode = FeatureStore.weatherWidgetMode(context, id)
-                    val blend = FeatureStore.widgetBlendAmount(context, id)
-                        .let { if (it > 0) it else if (FeatureStore.widgetBlend(context, id)) FULL_BLEND else 0 }
-                    val pictureAlpha = 1f - (blend / FULL_BLEND.toFloat()).coerceIn(0f, 1f)
                     if (bgMode == 2 && weather != null) {
                         val live = liveBackdropBitmap(context, weather)
                         if (live != null) {
                             views.setImageViewBitmap(R.id.widget_weather_bg, live)
                             views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
-                            views.setFloat(R.id.widget_weather_bg, "setAlpha", pictureAlpha)
                         } else {
                             views.setImageViewResource(R.id.widget_weather_bg, weatherBackground(weather.condition))
                             views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
-                            views.setFloat(R.id.widget_weather_bg, "setAlpha", pictureAlpha)
                         }
                     } else if (bgMode == 1 && weather != null) {
                         views.setImageViewResource(R.id.widget_weather_bg, weatherBackground(weather.condition))
                         views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
-                        views.setFloat(R.id.widget_weather_bg, "setAlpha", pictureAlpha)
                     } else {
                         // Standard (and the no-weather fallback): the host
                         // draws the card plate.
@@ -425,6 +413,10 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                         )
                     )
                     views.setOnClickPendingIntent(
+                        R.id.widget_weather_hours,
+                        pageIntent(context, id)
+                    )
+                    views.setOnClickPendingIntent(
                         R.id.widget_weather_root,
                         rootTapIntent(context, WeatherWidgetProvider::class.java)
                     )
@@ -439,14 +431,6 @@ class WeatherWidgetProvider : AppWidgetProvider() {
 
     // The plain weather frame: no picture, no flipper — just the texts.
     // The host plate behind it still rounds the corners.
-    private fun flipCell(context: Context, hour: GeoWeather.HourPoint): RemoteViews {
-        val cell = RemoteViews(context.packageName, R.layout.widget_weather_flipcell)
-        cell.setTextViewText(R.id.widget_hour_time, WeatherUnits.hourLabel(context, hour.label))
-        cell.setImageViewResource(R.id.widget_hour_icon, iconFor(hour.condition, true))
-        cell.setTextViewText(R.id.widget_hour_temp, WeatherUnits.shortTemp(context, hour.tempC))
-        return cell
-    }
-
     private fun hourCell(context: Context, hour: GeoWeather.HourPoint): RemoteViews {
         val cell = RemoteViews(context.packageName, R.layout.widget_weather_hour)
         cell.setTextViewText(R.id.widget_hour_time, WeatherUnits.hourLabel(context, hour.label))
@@ -465,7 +449,7 @@ class WeatherWidgetProvider : AppWidgetProvider() {
         val views = RemoteViews(context.packageName, R.layout.widget_weather_plain)
         views.setViewVisibility(R.id.widget_weather_bg, View.GONE)
         runCatching {
-            fillContent(context, views, id, weather, hourly, flipper = false)
+            fillContent(context, views, id, weather, hourly)
         }.onFailure {
             views.setTextViewText(
                 R.id.widget_weather_temp,
@@ -609,6 +593,16 @@ class WeatherWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
+        if (intent.action == PAGE_ACTION) {
+            val id = intent.getIntExtra(EXTRA_WIDGET_ID, -1)
+            if (id >= 0) {
+                val next = (FeatureStore.weatherHoursOffset(context, id) + PLAIN_HOURS) % HOURS_SHOWN
+                FeatureStore.setWeatherHoursOffset(context, id, next)
+                val manager = AppWidgetManager.getInstance(context)
+                onUpdate(context, manager, intArrayOf(id))
+            }
+            return
+        }
         if (isRefreshAction(intent.action)) {
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(ComponentName(context, WeatherWidgetProvider::class.java))
@@ -616,11 +610,24 @@ class WeatherWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    private fun pageIntent(context: Context, id: Int): PendingIntent {
+        val intent = Intent(context, WeatherWidgetProvider::class.java)
+            .setAction(PAGE_ACTION)
+            .putExtra(EXTRA_WIDGET_ID, id)
+        return PendingIntent.getBroadcast(
+            context, PAGE_REQUEST_BASE + id, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     companion object {
         const val HOURS_SHOWN = 12
         const val PLAIN_HOURS = 6
         const val MPH_PER_KMH = 0.621371
         const val FULL_BLEND = 100
+        const val PAGE_ACTION = "com.supernova.launcher.features.WEATHER_PAGE"
+        const val EXTRA_WIDGET_ID = "widget_id"
+        const val PAGE_REQUEST_BASE = 9100
         const val LIVE_BITMAP_W = 480
         const val LIVE_BITMAP_H = 340
 

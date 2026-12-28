@@ -580,6 +580,13 @@ If you change this file, tell the user. It's your soul, and they should know."""
     // 1 the weather picture, 2 the live weather picture with effects.
     fun weatherWidgetMode(context: Context, widgetId: Int): Int =
         prefs(context).getInt("weather_widget_mode_$widgetId", 1)
+    // Which page of the hourly strip a weather widget shows (0 or 6);
+    // tapping the strip cycles it.
+    fun weatherHoursOffset(context: Context, widgetId: Int): Int =
+        prefs(context).getInt("weather_hours_offset_$widgetId", 0)
+    fun setWeatherHoursOffset(context: Context, widgetId: Int, offset: Int) =
+        prefs(context).edit().putInt("weather_hours_offset_$widgetId", offset).apply()
+
     fun setWeatherWidgetMode(context: Context, widgetId: Int, mode: Int) =
         prefs(context).edit().putInt("weather_widget_mode_$widgetId", mode).apply()
 

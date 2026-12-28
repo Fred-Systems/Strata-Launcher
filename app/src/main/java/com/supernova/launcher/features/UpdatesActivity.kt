@@ -72,7 +72,7 @@ class UpdatesActivity : AppCompatActivity() {
                 releaseTag = tag
                 column.removeAllViews()
                 column.addView(NovaUi.body(this@UpdatesActivity, "Latest: $name ($tag)"))
-                if (body.isNotBlank()) column.addView(NovaUi.body(this@UpdatesActivity, body))
+                if (body.isNotBlank()) column.addView(NovaUi.body(this@UpdatesActivity, latestSectionOnly(body)))
                 val current = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
                 val newer = isNewer(tag.removePrefix("v"), current.removePrefix("v"))
                 status.text = if (newer) "A newer release is ready: $tag" else "You are up to date ($current)."
@@ -88,6 +88,19 @@ class UpdatesActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // Only the newest release's own section: our published notes append a
+    // "More fixes (vX)" section per release, newest last, so the newest
+    // release's own summary is everything from the last such heading on.
+    // With no heading at all, the whole body is that release's own.
+    private fun latestSectionOnly(body: String): String {
+        val lines = body.lineSequence().toList()
+        val last = lines.indexOfLast { line ->
+            line.startsWith("More fixes") || line.startsWith("Strata Launcher v")
+        }
+        val kept = if (last < 0) lines else lines.drop(last)
+        return kept.joinToString("\n").trim()
     }
 
     // The release APK's download URL: the Strata-*.apk asset when the

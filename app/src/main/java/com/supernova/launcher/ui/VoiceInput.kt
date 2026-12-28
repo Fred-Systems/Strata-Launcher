@@ -88,19 +88,39 @@ object VoiceInput {
         )
         .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak now")
 
-    // On-device speech (Android 12+): heard text arrives via [onText];
-    // [onError] fires when the engine can't help (caller falls back).
-    fun listenOnDevice(context: Context, onText: (String) -> Unit, onError: () -> Unit) {
+    // A running on-device session: stop() finishes it and the final text
+    // arrives via the callbacks.
+    class Session internal constructor(
+        private val recognizer: SpeechRecognizer,
+        private val onStopped: () -> Unit
+    ) {
+        fun stop() {
+            runCatching { recognizer.stopListening() }
+            onStopped()
+        }
+    }
+
+    // On-device speech (Android 12+): heard text arrives via [onText],
+    // partials stream via [onPartial], loudness via [onLevel]; [onError]
+    // fires when the engine can't help (caller falls back).
+    @Suppress("LongParameterList", "ReturnCount")
+    fun listenOnDevice(
+        context: Context,
+        onText: (String) -> Unit,
+        onPartial: (String) -> Unit = {},
+        onLevel: (Float) -> Unit = {},
+        onError: () -> Unit
+    ): Session? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             onError()
-            return
+            return null
         }
         val recognizer = runCatching {
             SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         }.getOrNull()
         if (recognizer == null) {
             onError()
-            return
+            return null
         }
         recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
             override fun onResults(results: android.os.Bundle?) {
@@ -118,14 +138,28 @@ object VoiceInput {
 
             override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onRmsChanged(rmsdB: Float) {
+                // SpeechRecognizer RMS is roughly -2..10 dB; map to 0..1.
+                onLevel(((rmsdB + RMS_FLOOR_DB) / RMS_RANGE_DB).coerceIn(0f, 1f))
+            }
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
-            override fun onPartialResults(partialResults: android.os.Bundle?) = Unit
+            override fun onPartialResults(partialResults: android.os.Bundle?) {
+                val text = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty()
+                if (text.isNotBlank()) onPartial(text)
+            }
             override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
         })
-        runCatching { recognizer.startListening(recognizerIntent()) }
-            .onFailure { recognizer.destroy(); onError() }
+        val session = Session(recognizer) { }
+        val started = runCatching { recognizer.startListening(recognizerIntent()) }.isSuccess
+        if (!started) {
+            recognizer.destroy()
+            onError()
+            return null
+        }
+        return session
     }
 
     // -- Recording fallback ---------------------------------------------------
@@ -138,19 +172,8 @@ object VoiceInput {
 
     val isRecording: Boolean get() = recorder != null
 
-    // Toggles recording: starts when idle, stops and hands back the file
-    // when tapped again. False = couldn't start (caller explains).
-    fun toggleRecord(context: Context, onStopped: (File) -> Unit): Boolean {
-        val active = recorder
-        if (active != null) {
-            recorder = null
-            runCatching { active.stop() }
-            runCatching { active.release() }
-            val file = recordingFile
-            recordingFile = null
-            if (file != null && file.length() > 0) onStopped(file)
-            return true
-        }
+    fun startRecord(context: Context): Boolean {
+        if (recorder != null) return true
         val file = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
         val created = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
@@ -171,6 +194,35 @@ object VoiceInput {
         }.getOrDefault(false)
     }
 
+    // Stops recording and returns the audio file (null when nothing usable
+    // was captured).
+    fun stopRecord(): File? {
+        val active = recorder ?: return null
+        recorder = null
+        runCatching { active.stop() }
+        runCatching { active.release() }
+        val file = recordingFile
+        recordingFile = null
+        return file?.takeIf { it.length() > 0 }
+    }
+
+    // Toggles recording: starts when idle, stops and hands back the file
+    // when tapped again. False = couldn't start (caller explains).
+    fun toggleRecord(context: Context, onStopped: (File) -> Unit): Boolean {
+        if (recorder != null) {
+            stopRecord()?.let(onStopped)
+            return true
+        }
+        return startRecord(context)
+    }
+
+    // Current input level 0..1 (resets the recorder's peak on each read).
+    fun currentLevel(): Float = runCatching {
+        (recorder?.maxAmplitude ?: 0).toFloat() / MAX_AMPLITUDE
+    }.getOrDefault(0f)
+
+    private const val MAX_AMPLITUDE = 32767f
+
     fun stopRecording() {
         val active = recorder ?: return
         recorder = null
@@ -181,4 +233,6 @@ object VoiceInput {
 
     private const val KEY_MODE = "voice_input_mode"
     private const val RECORD_MAX_MS = 120_000
+    private const val RMS_FLOOR_DB = 2f
+    private const val RMS_RANGE_DB = 12f
 }

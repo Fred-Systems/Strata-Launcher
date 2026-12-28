@@ -1746,11 +1746,40 @@ class LauncherActivity :
             if (lastPost == null || System.currentTimeMillis() - lastPost.ts > 20L * 3600 * 1000) {
                 lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     val prefs = viewModel.state.value.prefs
-                    val interests = com.supernova.launcher.features.FeatureStore.memory(this@LauncherActivity)
-                        .joinToString("; ")
-                    val prompt = "Write one feed post of about ${prefs.aiFeedLengthWords.coerceIn(40, 1200)} words, focused on current news from around the world today, chosen and framed for this user. " +
-                        "Topic: ${prefs.aiFeedTopic.ifBlank { "the user's interests (${interests.ifBlank { "technology and the world today" }}) and what is happening in the world right now" }}. " +
-                        "Reply in exactly this format:\nTITLE: <one line title>\nBODY: <the post>\nIMAGE_URL: <a direct URL of an image from the internet that fits the post, or blank if you do not know one>\nIMAGE: <one line describing an image that fits the post>"
+                    val memory = com.supernova.launcher.features.FeatureStore.memory(this@LauncherActivity)
+                    val interests = memory.joinToString("; ")
+                    // Today's real stories for the user's interests, so the
+                    // post is written about something that actually happened
+                    // rather than invented from the model's training.
+                    val digest = com.supernova.launcher.features.LiveLookup.newsDigest(
+                        memory.take(3).ifEmpty { listOf(prefs.aiFeedTopic.ifBlank { "top stories" }) }
+                    )
+                    val prompt = buildString {
+                        append("Write one feed post of about ")
+                            .append(prefs.aiFeedLengthWords.coerceIn(40, 1200))
+                            .append(" words, focused on current news from around the world today, ")
+                            .append("chosen and framed for this user. ")
+                        append("Topic: ")
+                            .append(prefs.aiFeedTopic.ifBlank {
+                                "the user's interests (${interests.ifBlank { "technology and the world today" }}) " +
+                                    "and what is happening in the world right now"
+                            })
+                            .append(". ")
+                        if (digest.isNotBlank()) {
+                            append("These are real stories from today (title (source): snippet). ")
+                            append("Write the post about the single most newsworthy one that fits the ")
+                            append("user's interests, grounded in what these articles say — do not invent ")
+                            append("events or details:\n")
+                            append(digest)
+                            append("\n")
+                        }
+                        append("Reply in exactly this format:\n")
+                        append("TITLE: <one line title>\n")
+                        append("BODY: <the post>\n")
+                        append("IMAGE_URL: <a direct URL of an image from the internet that fits the post, ")
+                        append("or blank if you do not know one>\n")
+                        append("IMAGE: <one line describing an image that fits the post>")
+                    }
                     val raw = com.supernova.launcher.features.AiEngine.askOnce(this@LauncherActivity, prompt)
                         .getOrNull() ?: return@launch
                     val (title, body) = com.supernova.launcher.features.AiEngine.parsePost(raw, "Feed post")

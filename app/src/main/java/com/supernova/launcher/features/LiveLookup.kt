@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -269,20 +270,88 @@ object LiveLookup {
         return topic.ifBlank { "top stories" }
     }
 
-    private fun newsLookup(query: String): LiveResult? {
-        val topic = cleanTopic(query)
-        val rss = httpGet(
+    // -- News (Google News RSS for curation, Bing News RSS for depth) -----------
+
+    // One story: what Google surfaced (title, source), enriched with the
+    // outlet's own words when Bing carries the same story (snippet and a
+    // direct article URL that can be deep-read).
+    data class NewsStory(
+        val title: String,
+        val source: String,
+        val snippet: String,
+        val url: String
+    )
+
+    // The day's stories for a topic in Google's pick order, enriched with
+    // Bing's snippets and direct links where the two agree on the story.
+    fun newsStories(topic: String): List<NewsStory> {
+        val google = httpGet(
             "https://news.google.com/rss/search?q=" +
                 URLEncoder.encode(if (topic == "top stories") "top stories" else topic, "UTF-8") +
                 "&hl=en-US&gl=US&ceid=US:en"
-        )
-        val rssStories = rss?.let { parseRssStories(it) }.orEmpty()
-        if (rssStories.isNotEmpty()) {
+        )?.let { parseGoogleStories(it) }.orEmpty()
+        if (google.isEmpty()) return emptyList()
+        val bing = httpGet(
+            "https://www.bing.com/news/search?q=" + URLEncoder.encode(topic, "UTF-8") + "&format=rss"
+        )?.let { parseBingStories(it) }.orEmpty()
+        return google.mapIndexed { index, story ->
+            val match = bing.firstOrNull { it.title.normalizedTitle() == story.title.normalizedTitle() }
+                ?: bing.firstOrNull {
+                    val head = it.title.normalizedTitle().take(TITLE_MATCH_CHARS)
+                    head.isNotBlank() && story.title.normalizedTitle().startsWith(head)
+                }
+                // The topic feed carries other outlets' picks: anchor Bing's
+                // search on the headline itself for the stories shown.
+                ?: if (index < MAX_NEWS) bingStoryFor(story.title) else null
+            if (match != null) story.copy(snippet = match.snippet, url = match.url) else story
+        }
+    }
+
+    // Bing's news search anchored on a headline: its top result is the story
+    // itself (or closely related coverage of the same event), with the
+    // outlet's own snippet and a direct article URL.
+    private fun bingStoryFor(title: String): NewsStory? {
+        val xml = httpGet(
+            "https://www.bing.com/news/search?q=" + URLEncoder.encode(title, "UTF-8") + "&format=rss"
+        ) ?: return null
+        return parseBingStories(xml).firstOrNull()
+    }
+
+    // A compact digest of real stories for the given interests, for prompts
+    // that must be grounded in what actually happened: one line per story.
+    fun newsDigest(queries: List<String>): String {
+        val lines = mutableListOf<String>()
+        queries.take(MAX_DIGEST_QUERIES).forEach { query ->
+            if (query.isBlank()) return@forEach
+            newsStories(query).take(STORIES_PER_DIGEST).forEach { story ->
+                lines.add(
+                    buildString {
+                        append("- ${story.title}")
+                        if (story.source.isNotBlank()) append(" (${story.source})")
+                        if (story.snippet.isNotBlank()) append(": ${story.snippet}")
+                    }
+                )
+            }
+        }
+        return lines.joinToString("\n").take(DIGEST_CHARS)
+    }
+
+    private fun newsLookup(query: String): LiveResult? {
+        val topic = cleanTopic(query)
+        val stories = newsStories(topic)
+        if (stories.isNotEmpty()) {
             val answer = buildString {
                 append("Latest on $topic:\n")
-                rssStories.take(MAX_NEWS).forEachIndexed { index, (title, snippet) ->
-                    append("\n${index + 1}. $title")
-                    if (snippet.isNotBlank()) append(" — $snippet")
+                stories.take(MAX_NEWS).forEachIndexed { index, story ->
+                    append("\n${index + 1}. ${story.title}")
+                    if (story.source.isNotBlank()) append(" (${story.source})")
+                    if (story.snippet.isNotBlank()) append("\n   ${story.snippet}")
+                    // The top stories get the article's own words too when
+                    // the outlet's page can be fetched; snippets carry the
+                    // rest, and a page that will not give text is skipped.
+                    if (index < DEEP_READS && story.url.isNotBlank()) {
+                        articleExcerpt(story.url)?.let { append("\n   From the article: $it") }
+                    }
                 }
             }
             return LiveResult(answer)
@@ -290,21 +359,93 @@ object LiveLookup {
         return duckNewsLookup(topic)
     }
 
-    // (title, description snippet) per RSS item, source suffix stripped
-    // from the title.
-    private fun parseRssStories(xml: String): List<Pair<String, String>> {
+    // (title, source, related-coverage note) per Google News item; its
+    // description is a list of related-coverage links, kept as the fallback
+    // snippet when Bing has no matching story.
+    private fun parseGoogleStories(xml: String): List<NewsStory> {
+        val items = Regex("<item>(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml)
+        return items.mapNotNull { match ->
+            val body = match.groupValues[1]
+            val rawTitle = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
+                .find(body)?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+            val title = unescapeHtml(rawTitle.trim())
+            // "Headline - Source": the source is whatever follows the last
+            // dash, and only when a dash is there at all.
+            val clean = title.substringBeforeLast(" - ").trim()
+            val source = if (clean != title) title.substringAfterLast(" - ").trim() else ""
+            if (clean.isBlank()) return@mapNotNull null
+            NewsStory(clean, source, parseRelatedCoverage(body), "")
+        }.distinctBy { it.title }.toList()
+    }
+
+    // The related-coverage list inside a Google News description, flattened
+    // to plain "title; title; ..." text.
+    private fun parseRelatedCoverage(itemBody: String): String {
+        val desc = Regex("<description>(.*?)</description>", RegexOption.DOT_MATCHES_ALL)
+            .find(itemBody)?.groupValues?.getOrNull(1).orEmpty()
+        // The description arrives HTML-escaped, so unescape first and only
+        // then strip the anchor tags it turns into.
+        val titles = Regex("<a[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(unescapeHtml(desc))
+            .map { m ->
+                m.groupValues[1].replace(Regex("<[^>]+>"), " ")
+                    .replace(Regex("\\s+"), " ").trim()
+            }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .drop(1) // the first entry repeats the story's own headline
+            .joinToString("; ")
+        return titles.take(SNIPPET_CHARS)
+    }
+
+    private fun parseBingStories(xml: String): List<NewsStory> {
         val items = Regex("<item>(.*?)</item>", RegexOption.DOT_MATCHES_ALL).findAll(xml)
         return items.mapNotNull { match ->
             val body = match.groupValues[1]
             val title = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
-                .find(body)?.groupValues?.getOrNull(1) ?: return@mapNotNull null
+                .find(body)?.groupValues?.getOrNull(1)
+                ?.let { unescapeHtml(it.trim()) }.orEmpty()
+            if (title.isBlank()) return@mapNotNull null
             val desc = Regex("<description>(.*?)</description>", RegexOption.DOT_MATCHES_ALL)
                 .find(body)?.groupValues?.getOrNull(1).orEmpty()
-            val snippet = unescapeHtml(desc.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " "))
-                .trim().take(SNIPPET_CHARS)
-            unescapeHtml(title.trim()).substringBeforeLast(" - ").trim()
-                .ifBlank { null }?.let { it to snippet }
-        }.distinctBy { it.first }.toList()
+            val snippet = unescapeHtml(desc).replace(Regex("<[^>]+>"), " ")
+                .replace(Regex("\\s+"), " ").trim().take(SNIPPET_CHARS)
+            val link = Regex("<link>(.*?)</link>", RegexOption.DOT_MATCHES_ALL)
+                .find(body)?.groupValues?.getOrNull(1).orEmpty()
+            NewsStory(title, "", snippet, directUrl(link))
+        }.distinctBy { it.title }.toList()
+    }
+
+    // Bing's RSS links wrap the article in a redirect carrying the real URL
+    // in its url= parameter; unwrap it so the article can be fetched.
+    private fun directUrl(link: String): String {
+        val unescaped = link.replace("&amp;", "&")
+        val encoded = Regex("[?&]url=([^&]+)").find(unescaped)?.groupValues?.getOrNull(1)
+            ?: return unescaped
+        return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(unescaped)
+    }
+
+    private fun String.normalizedTitle(): String =
+        lowercase(Locale.US).replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
+
+    // The first meaty paragraphs of an article page as plain text: enough of
+    // the story to answer with the article's own words, not just the
+    // headline. Null when the page will not give text (paywall, bot wall,
+    // JavaScript-only), so the caller falls back to the feed snippet.
+    fun articleExcerpt(url: String): String? {
+        if (!url.startsWith("http")) return null
+        val html = browserGet(url) ?: return null
+        val text = html
+            .replace(Regex("(?is)<(script|style|nav|header|footer|aside|form|noscript)[^>]*>.*?</\\1>"), " ")
+            .replace(Regex("(?s)<!--.*?-->"), " ")
+            .replace(Regex("(?i)</(p|div|h[1-6]|li|article|section|tr)>"), "\n")
+            .replace(Regex("(?i)<br\\s*/?>"), "\n")
+            .replace(Regex("<[^>]+>"), " ")
+        val paragraphs = text.split("\n")
+            .map { unescapeHtml(it).replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length >= MIN_PARAGRAPH_CHARS && it.count { c -> c.isLetter() } * 2 > it.length }
+            .take(EXCERPT_PARAGRAPHS)
+        return paragraphs.joinToString(" ").take(EXCERPT_CHARS).ifBlank { null }
     }
 
     private fun duckNewsLookup(topic: String): LiveResult? {
@@ -552,11 +693,49 @@ object LiveLookup {
         }
     }
 
+    // A plain browser-shaped GET for article pages (many outlets refuse
+    // non-browser agents), with its own shorter timeouts.
+    private fun browserGet(url: String): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = ARTICLE_TIMEOUT_MS
+                readTimeout = ARTICLE_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", BROWSER_UA)
+                setRequestProperty("Accept", "text/html")
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            }
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                null
+            } else {
+                connection.inputStream.bufferedReader().use { it.readText() }
+            }
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("article excerpt", e)
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_POINTS = 120
     private const val HISTORY_DAYS = 365
     private const val MAX_NEWS = 5
-    private const val SNIPPET_CHARS = 220
+    private const val SNIPPET_CHARS = 320
+    private const val DEEP_READS = 2
+    private const val EXCERPT_PARAGRAPHS = 3
+    private const val EXCERPT_CHARS = 700
+    private const val MIN_PARAGRAPH_CHARS = 80
+    private const val ARTICLE_TIMEOUT_MS = 8_000
+    private const val TITLE_MATCH_CHARS = 40
+    private const val MAX_DIGEST_QUERIES = 3
+    private const val STORIES_PER_DIGEST = 3
+    private const val DIGEST_CHARS = 2600
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
     private const val COMING_HOURS = 6
 }
