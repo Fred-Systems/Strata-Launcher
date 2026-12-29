@@ -105,6 +105,12 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
             override fun onChildViewAdded(parent: View?, child: View?) {
                 post {
                     WidgetMarquees.select(this@SupernovaWidgetHostView, marqueeHolders, restart = false)
+                    // The framework re-asserts its own (square / background)
+                    // corner enforcement as the widget's content lands, which
+                    // dropped third-party widgets back to their own shape once
+                    // they "activated". Re-assert the launcher's radius here so
+                    // every widget stays rounded like the Strata ones.
+                    applyCornerClip()
                 }
             }
 

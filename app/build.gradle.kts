@@ -28,8 +28,8 @@ android {
         applicationId = "com.fredsystems.strata"
         minSdk = 28
         targetSdk = 36
-        versionCode = 76
-        versionName = "v0.4.40"
+        versionCode = 77
+        versionName = "v0.4.41"
         // For app/src/androidTest (SmokeTest): read its warning before
         // running it on a phone in use.
         testInstrumentationRunner = "com.supernova.launcher.LauncherTestRunner"

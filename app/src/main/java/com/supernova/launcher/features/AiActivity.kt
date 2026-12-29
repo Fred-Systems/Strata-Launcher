@@ -62,7 +62,7 @@ class AiActivity : AppCompatActivity() {
     private val agentMode: Boolean get() = inputMode == InputMode.AGENT
     private val modeChips = mutableListOf<Pair<InputMode, TextView>>()
     private lateinit var dotsView: TextView
-    private lateinit var thinkingView: TextView
+    private lateinit var thinkingView: ThinkingDotsView
     private lateinit var statusLabel: TextView
     private var voiceButton: android.widget.ImageView? = null
     // The stop-reply button (shown in place of Send while a reply generates)
@@ -574,12 +574,14 @@ class AiActivity : AppCompatActivity() {
         // inline in the messages, right after the instruction that started
         // it (see agentAnchorIndex), and stays there while the chat grows.
         messagesStack.addView(messagesColumn)
-        thinkingView = TextView(this).apply {
-            text = "Thinking…"
-            textSize = 13f
-            setTextColor(NovaUi.secondaryText(this@AiActivity))
+        // Three thick rolling dots while Strata thinks, in place of the old
+        // plain "Thinking…" line.
+        thinkingView = ThinkingDotsView(this).apply {
             visibility = View.GONE
-            setPadding(NovaUi.dp(this@AiActivity, 52), NovaUi.dp(this@AiActivity, 6), 0, NovaUi.dp(this@AiActivity, 10))
+            setPadding(
+                NovaUi.dp(this@AiActivity, 52), NovaUi.dp(this@AiActivity, 6),
+                0, NovaUi.dp(this@AiActivity, 10)
+            )
         }
         messagesStack.addView(thinkingView)
         scroll.addView(messagesStack)
@@ -2143,7 +2145,10 @@ class AiActivity : AppCompatActivity() {
             val att = pendingAttachment.also { pendingAttachment = null }
             refreshAttachRow()
             refreshMessages()
-            setThinking(true)
+            // The temporary chat replies through AiEngine.reply directly (no
+            // busy flag for the collector to see), so its thinking dots are
+            // shown and hidden here.
+            if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
             setResponding(true)
             chatJob = lifecycleScope.launch(Dispatchers.IO) {
                 AgentActivityLog.beginChat(applicationContext, text)
@@ -2153,7 +2158,7 @@ class AiActivity : AppCompatActivity() {
                 AgentActivityLog.finishChat(answer)
                 withContext(Dispatchers.Main) {
                     setResponding(false)
-                    setThinking(false)
+                    if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
                     val cur = tempChat ?: return@withContext
                     tempChat = cur.copy(messages = cur.messages + FeatureStore.ChatMsg("assistant", answer))
                     refreshMessages()
@@ -4279,33 +4284,49 @@ object NovaMedia {
         return saveBitmapToGallery(context, bitmap, name)
     }
 
-    // Downloads a file the assistant linked to, into Download/Strata.
+    // Downloads a file the assistant linked to, into Download/Strata. It never
+    // throws: a bad URL, a redirect, an HTTP error (a video link that is really
+    // a page, a 404) or a dropped connection all return null and the caller
+    // toasts — an exception here used to crash the app, since the save runs in
+    // a coroutine. A half-written entry is cleaned up on failure.
+    @Suppress("MagicNumber")
     fun saveUrlToDownloads(context: Context, url: String): String? {
         val name = url.substringAfterLast('/').substringBefore('?')
             .ifBlank { "nova_file_${System.currentTimeMillis()}" }
         val mime = android.webkit.MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
             ?: "application/octet-stream"
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, name)
-            put(MediaStore.Downloads.MIME_TYPE, mime)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Downloads.RELATIVE_PATH, "Download/Strata")
+        var uri: android.net.Uri? = null
+        val result = runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Downloads.RELATIVE_PATH, "Download/Strata")
+                }
             }
+            val inserted = context.contentResolver
+                .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+            uri = inserted
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 120_000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Strata-Launcher")
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                context.contentResolver.openOutputStream(inserted)?.use { out ->
+                    conn.inputStream.use { input -> input.copyTo(out) }
+                } ?: return@runCatching null
+            } finally {
+                conn.disconnect()
+            }
+            name
+        }.getOrNull()
+        if (result == null) {
+            uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
         }
-        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: return null
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 20_000
-        conn.readTimeout = 120_000
-        try {
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                conn.inputStream.use { input -> input.copyTo(out) }
-            } ?: return null
-        } finally {
-            conn.disconnect()
-        }
-        return name
+        return result
     }
 
     fun saveVideoToGallery(context: Context, file: File) {

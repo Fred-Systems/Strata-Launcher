@@ -1379,9 +1379,17 @@ class LiveDragController(
                 val point = dropPointOnCanvas(target.canvas, payload)
                 if (point != null) {
                     val p = workspacePlacement(target.canvas, prefs, point.x, point.y)
+                    // The apps-area drop hit-tests the widget's live cells in
+                    // screen space, so it must aim at the icon being carried
+                    // (the picture's centre), not the finger: the finger can
+                    // sit off to the side of the picture and miss the cell the
+                    // user visually dropped onto.
+                    val picture = dragLayer.visualRect()
+                    val dropX = picture?.centerX() ?: rawX
+                    val dropY = picture?.centerY() ?: rawY
                     val accepted = drops.onDropToWorkspace(
                         payload, target.page, p[0].toInt(), p[1].toInt(), p[2], p[3], p[4], p[5],
-                        rawX, rawY
+                        dropX, dropY
                     )
                     if (accepted) {
                         dropHaptic(landed = true)
