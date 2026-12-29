@@ -116,7 +116,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     }
 
     // The app rows of one update: a square-ish grid for the area's shape,
-    // icons at 62% of a cell.
+    // icons rendered at their cells' own resolution.
     @Suppress("LongParameterList")
     private fun drawRows(
         context: Context,
@@ -138,21 +138,16 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         val density = context.resources.displayMetrics.density
         val (cols, rows) = gridFor(apps.size, wDp.toFloat() / hDp)
         val cellDp = min(wDp.toFloat() / cols, hDp.toFloat() / rows)
-        // Sized like a home-screen icon (the user's icon scale too).
-        // Capped: a widget's RemoteViews travel through the binder, whose
-        // budget is small, and a huge widget with many apps at full cell
-        // size overflowed it (the update was dropped and the widget went
-        // blank).
-        val iconScale = runCatching { context.appGraph.preferences.latest?.iconScale }
-            .getOrNull() ?: 1f
-        // More apps, smaller icons: a widget update travels in one binder
-        // transaction, so the per-icon size is a budget, not a guess. Each
-        // ARGB_8888 icon costs 4 bytes per pixel; these steps keep a full
-        // area comfortably under the limit (worst case ~48 apps x 44px
-        // bitmaps ≈ 370 KB of pixels, before the cells' overhead).
+        // The icon bitmap is rendered at the resolution it is shown at — the
+        // cell's own pixel size — so the ImageView draws it close to 1:1 and
+        // sharp. The old fixed 36–96px caps sat far below the cell, so every
+        // icon was blown up and looked soft. The cap now follows a binder
+        // budget (each icon costs cap²·4 bytes, stepping down as the count
+        // grows) so the whole grid still parcels safely; the small-icon
+        // retry pass stays tiny.
+        val cellPhysicalPx = (cellDp * density).toInt().coerceAtLeast(1)
         val iconCapPx = iconCapFor(apps.size, smallIcons)
-        val iconPx = (cellDp * density * ICON_CELL_FRACTION * iconScale).toInt()
-            .coerceIn(MIN_ICON_PX, iconCapPx)
+        val iconPx = cellPhysicalPx.coerceIn(MIN_ICON_PX, iconCapPx)
         // The widget's own icon-size setting, as a share of the cell the
         // icon is drawn at (padding baked into the bitmap, so the grid
         // itself never changes), and whether names show under the icons.
@@ -206,11 +201,22 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             )
         }
         runCatching {
+            // The request code used to be derived from the class name alone
+            // (mod 997): two apps sharing a common class name like
+            // ".MainActivity" collided onto one PendingIntent, and
+            // FLAG_UPDATE_CURRENT then repointed every one of those cells at
+            // the last app drawn — so a tap opened a different app than the
+            // icon shown. Each app now gets its own PendingIntent: a request
+            // code over the full package/class, plus a unique data URI (the
+            // identity of a PendingIntent is request code + intent filter,
+            // and the URI makes the filter unique per app).
+            val appKey = "${app.packageName}/${app.className}"
             cell.setOnClickPendingIntent(
                 R.id.widget_apps_area_cell,
                 PendingIntent.getBroadcast(
-                    context, 9750 + id * 31 + app.className.hashCode().mod(997),
+                    context, appKey.hashCode(),
                     Intent(context, CarouselOpenReceiver::class.java)
+                        .setData(android.net.Uri.parse("strata-app://launch/$appKey"))
                         .putExtra(CarouselOpenReceiver.EXTRA_PACKAGE, app.packageName)
                         .putExtra(CarouselOpenReceiver.EXTRA_CLASS, app.className),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -352,22 +358,40 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         return out
     }
 
-    private fun iconCapFor(count: Int, smallIcons: Boolean): Int = when {
-        smallIcons -> FALLBACK_ICON_PX
-        count > MANY_APPS_XL -> DENSE4_ICON_PX
-        count > MANY_APPS_HIGH -> DENSE3_ICON_PX
-        count > MANY_APPS_LOW -> DENSE2_ICON_PX
-        count > MANY_APPS_LOW_SMALL -> DENSE1_ICON_PX
-        else -> MAX_ICON_PX
+    // The per-icon pixel cap for a grid of `count` apps. The budget share
+    // (square root of ICON_PIXEL_BUDGET / count) is what bounds it in
+    // practice — big and sharp for a sparse area, stepping down as apps
+    // pile in so the grid still parcels under the binder limit. The old
+    // fixed steps stay as a floor; the small-icon retry pass stays tiny.
+    private fun iconCapFor(count: Int, smallIcons: Boolean): Int {
+        if (smallIcons) return FALLBACK_ICON_PX
+        val legacy = when {
+            count > MANY_APPS_XL -> DENSE4_ICON_PX
+            count > MANY_APPS_HIGH -> DENSE3_ICON_PX
+            count > MANY_APPS_LOW -> DENSE2_ICON_PX
+            count > MANY_APPS_LOW_SMALL -> DENSE1_ICON_PX
+            else -> MAX_ICON_PX
+        }
+        val budget = sqrt(ICON_PIXEL_BUDGET.toDouble() / count.coerceAtLeast(1))
+            .toInt().coerceIn(MIN_ICON_PX, MAX_RENDER_ICON_PX)
+        return legacy.coerceAtLeast(budget)
     }
 
     companion object {
 
-        // An app icon's share of its cell, and the pixel bounds it is drawn
-        // between (a widget's RemoteViews have a small binder budget).
-        private const val ICON_CELL_FRACTION = 0.62f
+        // The pixel bounds an icon is rendered between (a widget's
+        // RemoteViews have a small binder budget).
         private const val MIN_ICON_PX = 24
         private const val MAX_ICON_PX = 96
+        // The whole grid's pixel budget: sqrt(budget / count) per icon keeps
+        // a sparse area sharp (≈193px at 4 apps, ≈158px at 6) while a
+        // crowded one steps down safely (≈46px at 48 apps). Each ARGB_8888
+        // icon costs 4 bytes/px², so the whole grid stays near 600KB of
+        // pixels — under the ~1MB binder limit with the cells' overhead,
+        // and the small-icon retry ladder covers any phone that parcels
+        // less.
+        private const val ICON_PIXEL_BUDGET = 150_000
+        private const val MAX_RENDER_ICON_PX = 256
         // Past these counts the per-icon bitmap shrinks, so a crowded area
         // still fits one binder parcel (icons scale to their cells anyway).
         // Each ARGB_8888 icon costs 4 bytes/px²; 96px ≈ 37KB, so 6 icons
@@ -442,14 +466,26 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             refresh(context, widgetId)
         }
 
-        // A drag inside the widget (the launcher's widget host) lands
-        // the app at `fromDisplayed` on `toDisplayed`: move it there in
-        // the saved order, the apps in between keeping their places.
-        fun moveDisplayedApp(context: Context, widgetId: Int, fromDisplayed: Int, toDisplayed: Int) {
+        // The move by identity: `app` (the one the user actually grabbed —
+        // a drag's index can be stale against a redraw that has not landed
+        // yet, which is how places used to switch on their own) lands at
+        // `toDisplayed`. Its own place is re-found in the saved order at
+        // drop time, so the app that moves is always the one under the
+        // finger. True when something moved.
+        @Suppress("ReturnCount")
+        fun moveAppToDisplayed(
+            context: Context,
+            widgetId: Int,
+            app: CarouselApp,
+            toDisplayed: Int
+        ): Boolean {
             val displayed = displayedApps(context, widgetId)
-            if (fromDisplayed !in displayed.indices || toDisplayed !in displayed.indices ||
+            val fromDisplayed = displayed.indexOfFirst {
+                it.packageName == app.packageName && it.className == app.className
+            }
+            if (fromDisplayed < 0 || toDisplayed !in displayed.indices ||
                 fromDisplayed == toDisplayed
-            ) return
+            ) return false
             val result = displayed.toMutableList()
             val moving = result.removeAt(fromDisplayed)
             result.add(toDisplayed, moving)
@@ -466,6 +502,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             }
             without.add(insertAt, moving)
             FeatureStore.setAppsAreaApps(context, widgetId, without)
+            return true
         }
 
         fun refresh(context: Context, widgetId: Int) {

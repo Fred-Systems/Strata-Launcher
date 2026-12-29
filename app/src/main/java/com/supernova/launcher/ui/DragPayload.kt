@@ -39,14 +39,14 @@ sealed interface DragPayload {
     // and the row's flow (an app's shortcut screen, the activities picker,
     // a launcher action) places its result there.
     data class NewShortcut(val target: ShortcutTarget) : DragPayload
-    // An app lifted out of an apps-area widget's grid (index among the apps
-    // it shows right now): dropped on the home screen it becomes an icon
-    // there, dropped over an apps area it moves into that grid, and let go
+    // An app lifted out of an apps-area widget's grid: dropped on the home
+    // screen it becomes an icon there, dropped over an apps area it moves
+    // into that grid — by its identity, never by a pickup index, which a
+    // redraw between lift and drop could have made stale — and let go
     // nowhere it goes back.
     data class AppsAreaApp(
         val widgetId: Int,
-        val app: LaunchableApp,
-        val fromIndex: Int
+        val app: LaunchableApp
     ) : DragPayload
 }
 

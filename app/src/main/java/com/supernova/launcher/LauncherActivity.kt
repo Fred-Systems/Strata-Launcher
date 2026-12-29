@@ -5108,6 +5108,24 @@ class LauncherActivity :
                         menu.addRow("Corners ($cornerLabel)", R.drawable.ic_menu_edit) {
                             widgets.showCornerDialog(item, anchor)
                         }
+                        // Third-party widgets: one tap to the exact shape of
+                        // a Strata widget's (the shared default radius), for
+                        // those that still draw themselves square — no
+                        // dialog, no slider, the shape the rest of the page
+                        // has. A per-widget pick, so it holds whatever the
+                        // global corner setting says.
+                        if (item.widgetProvider?.startsWith(packageName) != true) {
+                            menu.addRow("Make rounded (Strata style)", R.drawable.ic_menu_edit) {
+                                com.supernova.launcher.features.FeatureStore.setWidgetCornerOverride(
+                                    this, cornerWidgetId,
+                                    com.supernova.launcher.features.FeatureStore.DEFAULT_WIDGET_CORNER_DP
+                                )
+                                widgets.refreshWidgetCorners()
+                                Toast.makeText(
+                                    this, "Rounded like a Strata widget.", Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                         // A background colour for Strata widgets' cards: pick
                         // from swatches or type a hex. Third-party widgets
                         // draw their own cards, so the row is ours only.
@@ -7385,7 +7403,10 @@ class LauncherActivity :
         val launchable = com.supernova.launcher.data.LaunchableApp(
             app.packageName, app.className, app.label
         )
-        drag.arm(cell, DragPayload.AppsAreaApp(widgetId, launchable, index)) {
+        // The payload carries the app's identity, not the pickup index: the
+        // move is resolved against the saved order at drop time, so a redraw
+        // between lift and drop can never send a different app travelling.
+        drag.arm(cell, DragPayload.AppsAreaApp(widgetId, launchable)) {
             appsAreaAppMenu(widgetId, app, cell)
         }
     }

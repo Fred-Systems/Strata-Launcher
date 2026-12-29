@@ -246,9 +246,54 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private val plateFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val plateStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
+    // The rounded clip a widget's content is drawn through: the same shape
+    // as the outline, cut at the canvas level so it cannot be undone by
+    // anything the framework or the widget's own content does to the
+    // outline (a modified ROM's corner enforcement, an apply that resets
+    // it) — third-party widgets, which have no plate of their own to round
+    // against, stayed square that way however the radius was set.
+    private val cornerClipPath = android.graphics.Path()
+    private var cornerClipW = -1
+    private var cornerClipH = -1
+    private var cornerClipR = -1f
+
+    // The radius in effect for the clip: the card inset's while it lasts,
+    // zero for a square (fullscreen) widget, the chosen radius otherwise —
+    // the same decision the outline makes, so the two never disagree.
+    private fun effectiveCornerPx(): Float = when {
+        cardInset.inUse -> cardInset.radius
+        squareCorners -> 0f
+        else -> cornerRadiusPx
+    }
+
+    // True when the canvas was clipped (and must be restored).
+    private fun clipToCorners(canvas: Canvas): Boolean {
+        val radius = effectiveCornerPx().coerceAtMost(minOf(width, height) / 2f)
+        if (radius <= 0f || width <= 0 || height <= 0) return false
+        if (width != cornerClipW || height != cornerClipH || radius != cornerClipR) {
+            cornerClipW = width
+            cornerClipH = height
+            cornerClipR = radius
+            cornerClipPath.reset()
+            cornerClipPath.addRoundRect(
+                0f, 0f, width.toFloat(), height.toFloat(), radius, radius,
+                android.graphics.Path.Direction.CW
+            )
+        }
+        canvas.save()
+        canvas.clipPath(cornerClipPath, android.graphics.Region.Op.INTERSECT)
+        return true
+    }
+
     override fun dispatchDraw(canvas: Canvas) {
         if (plate.draw && !squareCorners && !cardInset.inUse) drawPlate(canvas)
+        // Clip at the canvas level as well as by outline: the outline is
+        // kept (it is the anti-aliased shape on newer platforms), but a
+        // host whose platform drops or resets it still rounds — a plate-
+        // less (third-party) widget's corners especially.
+        val clipped = clipToCorners(canvas)
         super.dispatchDraw(canvas)
+        if (clipped) canvas.restore()
     }
 
     @Suppress("MagicNumber")
@@ -278,9 +323,19 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val longPressCheck = Runnable {
         if (parent != null && hasWindowFocus() && !longPressFired) {
+            // An apps-area press that started on an app cell belongs to the
+            // apps hold (it fires first and takes the stream). If that hold
+            // declined — the finger wandered off — the widget's own menu
+            // must not then hijack the gesture into a whole-widget drag:
+            // the user was touching an app, not the widget's empty space.
+            if (isAppsAreaWidget() && appsDownOnCell()) return@Runnable
             longPressFired = performLongClick()
         }
     }
+
+    // Whether the current press came down on one of the apps-area's cells.
+    private fun appsDownOnCell(): Boolean =
+        cellIndexAt(appsDownRawX, appsDownRawY, appsAreaCells()) >= 0
 
     // Carousel swipe: a horizontal fling on the carousel widget steps its
     // pages by the fling's speed (a fast swipe flies through several).
@@ -362,7 +417,13 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private var appsStealing = false
     private var appsDragCell: View? = null
     private var appsDragFrom = -1
+    private var appsDragApp: com.supernova.launcher.features.CarouselApp? = null
     private var appsUnclipped: List<Pair<ViewGroup, Boolean>> = emptyList()
+
+    // How far a held finger may wander (and stay inside the widget) before
+    // the hold is a swipe: a real drag covers this in a few frames, a
+    // wandering digitizer does not.
+    private val appsHoldDriftPx = APPS_HOLD_DRIFT_DP * context.resources.displayMetrics.density
 
     private fun isAppsAreaWidget(): Boolean = runCatching {
         val info = android.appwidget.AppWidgetManager.getInstance(context)
@@ -397,20 +458,47 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private fun cellIndexAt(rawX: Float, rawY: Float, cells: List<View>): Int =
         cells.indexOfFirst { it.hasPointOnScreen(rawX, rawY) }
 
+    // The cell under a screen point: the one containing it, or — a drop
+    // landing on a gap between cells counts too — the nearest one whose
+    // centre is within half a cell, so an aim just off an icon still moves
+    // that app instead of doing nothing.
+    private fun cellNearestAt(rawX: Float, rawY: Float, cells: List<View>): Int {
+        val exact = cellIndexAt(rawX, rawY, cells)
+        if (exact >= 0) return exact
+        var best = -1
+        var bestDist = Float.MAX_VALUE
+        cells.forEachIndexed { i, cell ->
+            val loc = IntArray(2)
+            cell.getLocationOnScreen(loc)
+            val cx = loc[0] + cell.width / 2f
+            val cy = loc[1] + cell.height / 2f
+            val dist = kotlin.math.hypot(
+                (rawX - cx).toDouble(), (rawY - cy).toDouble()
+            ).toFloat()
+            val reach = maxOf(cell.width, cell.height) / 2f
+            if (dist <= reach && dist < bestDist) {
+                bestDist = dist
+                best = i
+            }
+        }
+        return best
+    }
+
     // Rearranges an apps-area app the launcher's drag dropped at this screen
     // point onto one of THIS widget's own cells. It hit-tests the real cell
     // views (the same screen-coordinate test the widget's own drag uses), so
     // an in-widget move lands on the cell under the finger instead of being
     // recomputed from grid geometry that can disagree with what is drawn.
+    // The move is by identity — `app` is the one the user grabbed — so a
+    // stale pickup index can never send a different app travelling.
     // True when something moved.
     @Suppress("ReturnCount")
-    fun appsAreaDropAtScreen(fromIndex: Int, rawX: Float, rawY: Float): Boolean {
+    fun appsAreaDropAtScreen(app: com.supernova.launcher.features.CarouselApp, rawX: Float, rawY: Float): Boolean {
         if (!isAppsAreaWidget()) return false
-        val to = cellIndexAt(rawX, rawY, appsAreaCells())
-        if (to < 0 || to == fromIndex) return false
-        com.supernova.launcher.features.AppsAreaWidgetProvider
-            .moveDisplayedApp(context, appWidgetId, fromIndex, to)
-        return true
+        val to = cellNearestAt(rawX, rawY, appsAreaCells())
+        if (to < 0) return false
+        return com.supernova.launcher.features.AppsAreaWidgetProvider
+            .moveAppToDisplayed(context, appWidgetId, app, to)
     }
 
     // The launcher's side of an apps-area app: a hold on one opens its menu
@@ -428,15 +516,23 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         if (appsStealing) return@Runnable
         val cells = appsAreaCells()
         val index = cellIndexAt(appsDownRawX, appsDownRawY, cells)
-        // A held finger wanders a few pixels (small screens drift a lot):
-        // the hold takes as long as the pointer is still over the app it
-        // came down on. The old distance-from-down check aborted most
-        // real holds, and the lift then fired the cell's tap — the app
-        // opened and no menu or drag ever appeared. Over another cell
-        // it was a swipe, not a hold, and stays one.
-        if (index < 0 || cellIndexAt(appsCurRawX, appsCurRawY, cells) != index) {
-            return@Runnable
-        }
+        // A held finger wanders (small screens drift a lot, and a budget
+        // phone's digitizer more): the hold takes as long as the pointer
+        // has not travelled far and is still over this widget — over the
+        // same cell, or a neighbour only because the finger slid a few
+        // pixels. The old same-cell-only check aborted real holds on
+        // wandering digitizers (the lift then fired the cell's tap, or the
+        // widget's own long-press took the gesture); a strict
+        // distance-from-down check aborted most holds outright. A finger
+        // that has moved a real drag's worth is past the tolerance and
+        // stays a swipe.
+        if (index < 0) return@Runnable
+        val stillHeld = cellIndexAt(appsCurRawX, appsCurRawY, cells) == index ||
+            (kotlin.math.hypot(
+                (appsCurRawX - appsDownRawX).toDouble(),
+                (appsCurRawY - appsDownRawY).toDouble()
+            ) <= appsHoldDriftPx && hasPointOnScreen(appsCurRawX, appsCurRawY))
+        if (!stillHeld) return@Runnable
         val cell = cells.getOrNull(index) ?: return@Runnable
         // The launcher takes it: its menu shows at once, and moving the
         // finger turns that into a real drag (its dispatch sees the events
@@ -452,6 +548,11 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         }
         appsDragCell = cell
         appsDragFrom = index
+        // The grabbed app's identity, so the lift moves the app the finger
+        // came down on even if a redraw has not landed and the cell list
+        // has shifted under it.
+        appsDragApp = com.supernova.launcher.features.AppsAreaWidgetProvider
+            .displayedApps(context, appWidgetId).getOrNull(index)
         appsStealing = true
         // Ours now: the widget's own long-press menu stays out of it.
         removeCallbacks(longPressCheck)
@@ -480,15 +581,16 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         appsDragCell = null
         val from = appsDragFrom
         appsDragFrom = -1
+        val grabbed = appsDragApp
+        appsDragApp = null
         var to = -1
         if (step && cell != null && from >= 0) {
-            val loc = IntArray(2)
-            cell.getLocationOnScreen(loc)
-            val cx = loc[0] + cell.width / 2f
-            val cy = loc[1] + cell.height / 2f
-            to = appsAreaCells().indexOfFirst { other ->
-                other !== cell && other.hasPointOnScreen(cx, cy)
-            }
+            // Where the finger let go (its last move), against the full
+            // cell list — the same indices the saved order uses. The cell
+            // itself is excluded by the from/to equality below, so dropping
+            // back on itself moves nothing.
+            val hit = cellNearestAt(appsCurRawX, appsCurRawY, appsAreaCells())
+            to = if (hit >= 0 && hit != from) hit else -1
         }
         if (cell != null) {
             cell.translationX = 0f
@@ -498,9 +600,11 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         }
         appsUnclipped.forEach { (group, clipped) -> group.clipChildren = clipped }
         appsUnclipped = emptyList()
-        if (to >= 0 && to != from) {
+        // By identity: the app the finger came down on moves to the cell it
+        // was lifted over, whatever the cell list has since become.
+        if (to >= 0 && grabbed != null) {
             com.supernova.launcher.features.AppsAreaWidgetProvider
-                .moveDisplayedApp(context, appWidgetId, from, to)
+                .moveAppToDisplayed(context, appWidgetId, grabbed, to)
         }
         com.supernova.launcher.features.AppsAreaWidgetProvider.refresh(context, appWidgetId)
     }
@@ -596,11 +700,23 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     // lift settles it.
     private fun appsAreaDragTouch(ev: MotionEvent) {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_MOVE -> appsDragCell?.let { cell ->
-                cell.translationX = ev.rawX - appsDownRawX
-                cell.translationY = ev.rawY - appsDownRawY
+            MotionEvent.ACTION_MOVE -> {
+                // Keep the finger's live position: past the intercept, the
+                // moves come here (not through appsAreaMove), and the lift
+                // aims the drop at wherever the finger actually is.
+                appsCurRawX = ev.rawX
+                appsCurRawY = ev.rawY
+                appsDragCell?.let { cell ->
+                    cell.translationX = ev.rawX - appsDownRawX
+                    cell.translationY = ev.rawY - appsDownRawY
+                }
             }
-            MotionEvent.ACTION_UP -> finishAppsDrag(step = true)
+            MotionEvent.ACTION_UP -> {
+                // The lift's own point, for the drop aim.
+                appsCurRawX = ev.rawX
+                appsCurRawY = ev.rawY
+                finishAppsDrag(step = true)
+            }
             MotionEvent.ACTION_CANCEL -> finishAppsDrag(step = false)
         }
     }
@@ -671,6 +787,8 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         const val APPS_PICKUP_MS = 380L
         // How much a lifted app grows while it is dragged.
         const val APPS_DRAG_SCALE = 1.15f
+        // How far (in dp) a held finger may wander and stay a hold.
+        const val APPS_HOLD_DRIFT_DP = 28f
     }
 }
 

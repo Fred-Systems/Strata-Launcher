@@ -889,8 +889,11 @@ class WidgetController(
         val isStrataWidget = provider?.substringBefore('/') == activity.packageName
         val followsStrataCorners = isStrataWidget ||
             com.supernova.launcher.features.FeatureStore.widgetCornersAll(activity)
-        val radiusDp = radiusOverrideDp ?: if (!followsStrataCorners) 0
-            else if (override >= 0) override
+        // An explicit per-widget pick (its menu, or its "make rounded" row)
+        // wins over everything — including the global follow toggle being
+        // off, so "round this one widget" always means round.
+        val radiusDp = radiusOverrideDp ?: if (override >= 0) override
+            else if (!followsStrataCorners) 0
             else viewModel.state.value.prefs.widgetCornerRadius
         if (hostView is com.supernova.launcher.widget.SupernovaWidgetHostView) {
             hostView.cornerRadiusPx = if (radiusDp > 0) activity.dp(radiusDp).toFloat() else 0f

@@ -348,16 +348,18 @@ class WorkspaceDrops(
                 if (payload.widgetId == widgetId) {
                     // Hit-test the widget's real cells at the finger's screen
                     // point (the same test the widget's own drag uses), so an
-                    // in-widget move lands on the cell under it.
+                    // in-widget move lands on the cell under it. The move is
+                    // by the grabbed app's identity, never by a pickup index
+                    // that a redraw since the lift could have made stale.
                     val moved = (host as? com.supernova.launcher.widget.SupernovaWidgetHostView)
-                        ?.appsAreaDropAtScreen(payload.fromIndex, screenX, screenY) == true
+                        ?.appsAreaDropAtScreen(areaApp(payload.app), screenX, screenY) == true
                     if (!moved) {
                         // Fall back to the grid geometry (e.g. a host view that
                         // is not the live widget).
                         val to = appsAreaIndexAt(host, widgetId, rawCellX, rawCellY)
-                        if (to >= 0 && to != payload.fromIndex) {
+                        if (to >= 0) {
                             com.supernova.launcher.features.AppsAreaWidgetProvider
-                                .moveDisplayedApp(context, widgetId, payload.fromIndex, to)
+                                .moveAppToDisplayed(context, widgetId, areaApp(payload.app), to)
                         }
                     }
                 } else {
