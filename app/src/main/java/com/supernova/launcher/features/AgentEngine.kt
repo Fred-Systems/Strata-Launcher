@@ -55,6 +55,23 @@ object AgentEngine {
     fun isCommittal(action: String): Boolean = action in COMMITTAL
 
     private const val MAX_STEPS = 24
+    private const val WAIT_MAX_SECONDS = 30
+    private const val SEC_TO_MS = 1000L
+
+    // A task that is really "keep this conversation going" (wait for them to
+    // reply, answer, repeat) needs many more steps than a quick errand.
+    private const val MAX_STEPS_CONVERSATION = 80
+    private val CONVERSATION_HINTS = listOf(
+        "conversation", "keep talking", "keep the chat", "wait for", "wait until",
+        "when they", "when she", "when he", "when they reply", "respond back",
+        "reply back", "keep responding", "back and forth", "until they stop",
+        "chat with", "keep it going"
+    )
+
+    private fun stepBudget(goal: String): Int {
+        val lower = goal.lowercase()
+        return if (CONVERSATION_HINTS.any { it in lower }) MAX_STEPS_CONVERSATION else MAX_STEPS
+    }
 
     suspend fun runTask(
         context: Context,
@@ -75,6 +92,14 @@ object AgentEngine {
         return result
     }
 
+    // The agent's whole step loop: deliberately one large function (the
+    // baseline carried it here before the loop guard made it explicitly
+    // suppressed). Each rule it trips is listed so the suppress survives
+    // signature changes.
+    @Suppress(
+        "LoopWithTooManyJumpStatements", "LongMethod", "CyclomaticComplexMethod",
+        "NestedBlockDepth", "ReturnCount"
+    )
     private suspend fun runTaskBody(
         context: Context,
         instruction: String,
@@ -112,9 +137,15 @@ object AgentEngine {
         var lastSay = "Starting."
         var doneChecks = 0
         var verifyingDone = false
+        // Loop guard: the same action over and over (sending the same message
+        // again, tapping the same spot) means the agent is stuck, not making
+        // progress. Identical consecutive repeats are counted and blocked.
+        var lastSig = ""
+        var repeatCount = 0
+        var antiLoop = ""
         onStep(StepUpdate("Looking at the screen...", screenshotIfAny(), action = "info"))
         try {
-            for (step in 1..MAX_STEPS) {
+            for (step in 1..stepBudget(goal)) {
                 currentCoroutineContext().ensureActive()
                 if (AgentControl.stopRequested) {
                     val msg = "Stopped. $lastSay"
@@ -129,11 +160,34 @@ object AgentEngine {
                             action = "instruction", arg = extra)
                     )
                 }
-                val plan = planNext(app, provider, key, goal, lastSay)
+                val plan = planNext(app, provider, key, goal, lastSay, antiLoop)
+                antiLoop = ""
                 val action = plan.optString("action")
                 val arg = plan.optString("arg")
                 val say = plan.optString("say").ifBlank { describe(action, arg) }
                 lastSay = say
+                // Block a repeated identical action before it runs: scrolling
+                // (swipe) and waiting are allowed to repeat; sending the same
+                // message or making the same call twice is not.
+                val sig = "$action|$arg|${plan.optString("text")}"
+                if (sig == lastSig) repeatCount++ else { lastSig = sig; repeatCount = 1 }
+                val repeatLimit = when (action) {
+                    "message", "call", "dial", "download" -> 2
+                    "swipe", "wait", "back", "home" -> Int.MAX_VALUE
+                    else -> 3
+                }
+                if (repeatCount >= repeatLimit) {
+                    antiLoop = "You have now tried this exact action (\"$say\") " +
+                        "$repeatCount times in a row and it is not completing the goal. " +
+                        "Do NOT do it again — repeating it (sending the same message twice, " +
+                        "the same tap, the same call) will not help and can annoy the person " +
+                        "on the other end. Take a genuinely different step to make progress, " +
+                        "or if the goal is already achieved, reply done."
+                    lastSay = "That step kept repeating itself; changing approach."
+                    onStep(StepUpdate(lastSay, screenshotIfAny(), action = "antiloop"))
+                    delay(700)
+                    continue
+                }
                 if (confirmActions && isCommittal(action)) {
                     val gate = kotlinx.coroutines.CompletableDeferred<Boolean>()
                     AgentControl.pendingConfirm = gate
@@ -210,7 +264,11 @@ object AgentEngine {
                     "home" -> SupernovaAccessibilityService.goHome()
                     "call", "dial" -> callTarget(app, arg)
                     "message" -> messageTarget(app, arg, plan.optString("text"))
-                    "wait" -> delay(900)
+                    // wait, or wait <seconds>: a longer wait is how a
+                    // conversation task lets the other person reply.
+                    "wait" -> delay(
+                        (arg.toIntOrNull() ?: 1).coerceIn(1, WAIT_MAX_SECONDS) * SEC_TO_MS
+                    )
                     "download" -> {
                         val name = NovaMedia.saveUrlToDownloads(app, arg.trim())
                         if (name != null) "Downloaded $name to Download/Strata" else "Download failed"
@@ -238,12 +296,14 @@ object AgentEngine {
         return Result.success(msg)
     }
 
+    @Suppress("LongParameterList")
     private suspend fun planNext(
         context: Context,
         provider: AiProvider,
         key: String,
         goal: String,
-        lastSay: String
+        lastSay: String,
+        antiLoop: String
     ): JSONObject {
         val screen = SupernovaAccessibilityService.visibleTexts(50).joinToString("; ")
         val pkg = SupernovaAccessibilityService.currentPackage().orEmpty()
@@ -251,13 +311,16 @@ object AgentEngine {
         val system = """
             You are $appName running a phone-control agent. Reply with ONE JSON object only, no prose, no markdown:
             {"action":"open_app|tap_text|tap_xy|type|swipe|back|home|call|message|wait|launcher_create_category|launcher_add_to_category|launcher_remove_from_category|launcher_delete_category|launcher_auto_categorize|launcher_create_folder|launcher_add_home|launcher_add_dock|launcher_remove_home|launcher_hide_app|launcher_show_app|launcher_set_setting|launcher_set_avatar|download|live_lookup|done","arg":"text for the action","x":0.5,"y":0.5,"text":"message body for message action","say":"short status for the user","summary":"final summary if done"}
-            Rules: open_app arg is the app name. tap_text arg is visible label text to tap. type arg is the text to type into the focused field. swipe arg is up/down/left/right. call arg is a phone number or contact name. message arg is a phone number or contact name and text is the message. download arg is a file URL to save into Download/Strata. live_lookup arg is a question needing live data (a stock or crypto price, the news, weather, currency conversion, the time in a city, a Wikipedia summary): it returns the fetched answer as the step result — use it instead of guessing prices or news. Launcher customization: launcher_create_category arg is the category name. launcher_add_to_category / launcher_remove_from_category arg is "Category|App1,App2". launcher_delete_category arg is the category name. launcher_auto_categorize sorts every app into categories by what it is. launcher_create_folder arg is "FolderName|App1,App2" and puts that folder on the home screen. launcher_add_home arg is an app name. launcher_add_dock arg is "AppName" or "AppName|slot". launcher_remove_home arg is an app name. launcher_hide_app / launcher_show_app arg is an app name. launcher_set_avatar arg describes the wanted avatar (e.g. robot, ghost, spark, orb, with a colour word like pink robot) and plan name may carry a new name for the assistant; for a designed DiceBear avatar, arg may instead be a JSON config like {"style":"pixel-art","seed":"Strata","options":{"backgroundColor":"60a5fa"}} with a DiceBear style (adventurer, big-smile, bottts, dylan, fun-emoji, lorelei, micah, miniavs, notionists, open-peeps, personas, pixel-art, avataaars, thumbs) and only options that style supports (backgroundColor hex without #, eyes, hair, hairColor, skinColor, glasses, radius). launcher_set_setting arg is "key=value" with keys theme (dark/light/system), grid_cols, grid_rows, icon_scale, dock_count, drawer_columns, show_labels (true/false), accent_color, drawer_tab_content (label/icon/label_and_icon), icon_shape. done ONLY when the goal is fully achieved and the screen in front of you shows it achieved: if the goal has several parts, every part must be visibly done; if you have not yet seen the result of your last action, use wait (or another small action) and look again instead of done. Never done as a first reply unless the goal is already visibly complete. Never use emojis.
+            Rules: open_app arg is the app name. tap_text arg is visible label text to tap. type arg is the text to type into the focused field. swipe arg is up/down/left/right. call arg is a phone number or contact name. message arg is a phone number or contact name and text is the message. download arg is a file URL to save into Download/Strata. live_lookup arg is a question needing live data (a stock or crypto price, the news, weather, currency conversion, the time in a city, a Wikipedia summary): it returns the fetched answer as the step result — use it instead of guessing prices or news. Launcher customization: launcher_create_category arg is the category name. launcher_add_to_category / launcher_remove_from_category arg is "Category|App1,App2". launcher_delete_category arg is the category name. launcher_auto_categorize sorts every app into categories by what it is. launcher_create_folder arg is "FolderName|App1,App2" and puts that folder on the home screen. launcher_add_home arg is an app name. launcher_add_dock arg is "AppName" or "AppName|slot". launcher_remove_home arg is an app name. launcher_hide_app / launcher_show_app arg is an app name. launcher_set_avatar arg describes the wanted avatar (e.g. robot, ghost, spark, orb, with a colour word like pink robot) and plan name may carry a new name for the assistant; for a designed DiceBear avatar, arg may instead be a JSON config like {"style":"pixel-art","seed":"Strata","options":{"backgroundColor":"60a5fa"}} with a DiceBear style (adventurer, big-smile, bottts, dylan, fun-emoji, lorelei, micah, miniavs, notionists, open-peeps, personas, pixel-art, avataaars, thumbs) and only options that style supports (backgroundColor hex without #, eyes, hair, hairColor, skinColor, glasses, radius). launcher_set_setting arg is "key=value" with keys theme (dark/light/system), grid_cols, grid_rows, icon_scale, dock_count, drawer_columns, show_labels (true/false), accent_color, drawer_tab_content (label/icon/label_and_icon), icon_shape. done ONLY when the goal is fully achieved and the screen in front of you shows it achieved: if the goal has several parts, every part must be visibly done; if you have not yet seen the result of your last action, use wait (or another small action) and look again instead of done. Never done as a first reply unless the goal is already visibly complete. Messaging: the message action sends through the user's default messaging app (Google Messages or whatever they use) — you do not pick the app, just the number/contact and the text; write the body the way a real person would (short, warm, to the point) and never send the same message twice. Keeping a conversation going (wait for them to reply, then answer, and repeat): open the thread, use wait to let them reply, read their new message off the screen, and answer what they actually said — do not repeat yourself or send the same line again; keep this up (you have a large step budget for these) until the user stops you or the conversation has clearly ended (they say goodbye, or stop replying after a couple of waits). Do not give up early on a conversation task, and do not loop the same message while waiting. Never use emojis.
         """.trimIndent()
         val prompt = buildString {
             append("Goal: ").append(goal).append("\n")
             append("Previous step status: ").append(lastSay).append("\n")
             append("Foreground app: ").append(pkg).append("\n")
             append("Visible on screen: ").append(screen.ifBlank { "(nothing readable)" })
+            if (antiLoop.isNotBlank()) {
+                append("\nIMPORTANT: ").append(antiLoop).append("\n")
+            }
         }
         val raw = AiClient.chat(context, provider, key, FeatureStore.model(context), system, listOf(AiMessage("user", prompt)))
             .getOrElse { throw it }
@@ -361,12 +424,25 @@ object AgentEngine {
             }.isSuccess
     }
 
+    // Sends through the user's default messaging app (smsto: routes to it,
+    // Google Messages included). If no default is set, the chooser lets them
+    // pick rather than failing silently.
     private fun messageTarget(context: Context, target: String, body: String): Boolean {
         val number = resolveNumber(context, target)
         val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$number"))
             .putExtra("sms_body", body)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching { context.startActivity(intent) }.isSuccess
+        if (runCatching { context.startActivity(intent) }.isSuccess) return true
+        // No default messaging app answered smsto:: fall back to a share
+        // sheet so the user can still pick one rather than nothing happening.
+        return runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, body)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.isSuccess
     }
 
     private suspend fun screenshotIfAny(): Bitmap? {

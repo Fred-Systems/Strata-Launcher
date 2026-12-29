@@ -38,6 +38,7 @@ class FeedAdapter(
     private val cardBinder: CardViewBinder
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
+    @Suppress("LongParameterList")
     class Callbacks(
         val onGrantCalendar: () -> Unit,
         val onGrantContacts: () -> Unit,
@@ -45,6 +46,10 @@ class FeedAdapter(
         val onOpenContact: (ContactsCardSource.Starred, View) -> Unit,
         // Discuss an AI-written post with the assistant.
         val onDiscussPost: (com.supernova.launcher.features.FeatureStore.AiPost) -> Unit = {},
+        // The user's up/down vote on a post (the AI reads it back to write
+        // more of what they like), and removing a post for good.
+        val onVotePost: (Long, Int) -> Unit = { _, _ -> },
+        val onDeletePost: (Long) -> Unit = {},
         // The footer's Add card (the add sheet) and Feed settings; the empty
         // page's two kinds of card, and a ready-made card turned on by its
         // order key.
@@ -396,6 +401,30 @@ class FeedAdapter(
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, dp(6), 0, 0)
                 }
+                fun actionButton(label: String, active: Boolean, onClick: () -> Unit) {
+                    actions.addView(android.widget.TextView(context).apply {
+                        text = label
+                        textSize = 13f
+                        typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        setTextColor(if (active) accentColor else textColor)
+                        background = context.getDrawable(R.drawable.bg_nova_chip)
+                        setPadding(dp(12), dp(7), dp(12), dp(7))
+                        isClickable = true
+                        val lp = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                        lp.marginEnd = dp(6)
+                        layoutParams = lp
+                        setOnClickListener { onClick() }
+                    })
+                }
+                actionButton(if (post.vote > 0) "Liked" else "Like", post.vote > 0) {
+                    callbacks.onVotePost(post.ts, if (post.vote > 0) 0 else 1)
+                }
+                actionButton(if (post.vote < 0) "Disliked" else "Dislike", post.vote < 0) {
+                    callbacks.onVotePost(post.ts, if (post.vote < 0) 0 else -1)
+                }
+                actionButton("Delete", false) { callbacks.onDeletePost(post.ts) }
                 actions.addView(android.widget.TextView(context).apply {
                     text = "Discuss with Strata"
                     textSize = 13f

@@ -984,8 +984,9 @@ class LiveDragController(
             enterDragTarget(target)
         }
         if (target is DragTarget.Workspace) hoverWorkspace(target, rawX, rawY)
+        if (target is DragTarget.Dock) hoverDockSwap(target) else dockHoverCommittedRank = -1
         showDockMerge(if (target is DragTarget.Dock && dockMerge(target)) target.slot else null)
-        trackEdgeFlip(rawX, rawY)
+        trackEdgeFlip(rawX)
     }
 
     // A dock icon the picture's centre sits in the middle of: a drop there
@@ -998,6 +999,30 @@ class LiveDragController(
         val zone = target.slot.width * DOCK_MERGE_ZONE
         return payload != null && visual != null && host.canMergeIntoDock(payload, target.rank) &&
             abs(visual.centerX() - icon.centerX()) <= zone && abs(visual.centerY() - icon.centerY()) <= zone
+    }
+
+    // Live dock swap: a dock item dragged onto another dock slot trades
+    // places as it hovers (committed at once, like the pages' reorder),
+    // instead of only when let go. Dock-internal drags only — an item
+    // arriving from the pages still lands on the drop.
+    private var dockHoverCommittedRank = -1
+
+    @Suppress("ComplexCondition")
+    private fun hoverDockSwap(target: DragTarget.Dock) {
+        val payload = activeDragPayload as? DragPayload.ExistingItem
+        val item = payload?.let { p ->
+            viewModel.state.value.model.items.firstOrNull { it.id == p.itemId }
+        }
+        // A dock item dragged onto another dock slot trades places as it
+        // hovers. A folder-merge hover owns the spot (no swap under it), and
+        // a slot already committed (or the item's own) is left alone.
+        if (payload != null && item != null && item.container == ContainerType.DOCK &&
+            !dockMerge(target) && target.rank != item.rank &&
+            target.rank != dockHoverCommittedRank
+        ) {
+            dockHoverCommittedRank = target.rank
+            viewModel.moveItemToDock(payload.itemId, target.rank)
+        }
     }
 
     // The icon a dock drop would merge with grows a little until the hover
@@ -1216,11 +1241,13 @@ class LiveDragController(
         flipPageForDrag(if (dx < 0) 1 else -1)
     }
 
-    private fun trackEdgeFlip(rawX: Float, rawY: Float) {
+    private fun trackEdgeFlip(rawX: Float) {
         val pagerRect = binding.workspacePager.screenRect()
         val edge = context.dp(EDGE_FLIP_DP)
+        // The band is horizontal only, and wide: this runs only while a
+        // drag is live, and a 22dp band with a pill in it (and the page
+        // band's own height gate) meant most edge hovers never flipped.
         val direction = when {
-            rawY < pagerRect.top || rawY > pagerRect.bottom -> 0
             rawX <= pagerRect.left + edge -> -1
             rawX >= pagerRect.right - edge -> 1
             else -> 0
@@ -1585,6 +1612,8 @@ class LiveDragController(
         val dragged = activeDragPayload != null
         val sourcePage = dragSourcePage
         dragSourcePage = null
+        // The dock hover-swap starts fresh with the next drag.
+        dockHoverCommittedRank = -1
         val source = currentDragSource(activeDragPayload)
         onDragEnded(accepted, flewBack)
         revealSettled(source)
@@ -1825,9 +1854,9 @@ class LiveDragController(
         private const val DOCK_MERGE_MS = 120L
         // How far a second finger travels sideways to turn the page.
         private const val FLIP_SWIPE_DP = 48
-        private const val EDGE_FLIP_DP = 22
-        private const val EDGE_FLIP_DELAY_MS = 450L
-        private const val EDGE_FLIP_REPEAT_MS = 750L
+        private const val EDGE_FLIP_DP = 40
+        private const val EDGE_FLIP_DELAY_MS = 300L
+        private const val EDGE_FLIP_REPEAT_MS = 600L
         // How long a drag inside a window (an open folder) may stay past its
         // edge before it leaves for the home screen.
         private const val WINDOW_EXIT_DELAY_MS = 400L

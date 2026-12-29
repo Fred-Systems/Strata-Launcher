@@ -681,7 +681,7 @@ class SettingsActivity : AppCompatActivity() {
             openSection = { title -> navigateTo(title, 0) },
             // Strata screens.
             openAi = {
-                startActivity(Intent(this, com.supernova.launcher.features.AiActivity::class.java))
+                startActivity(com.supernova.launcher.features.AiActivity.newTaskIntent(this))
             },
             openSafeMode = {
                 startActivity(com.supernova.launcher.features.SafeModeActivity.enterIntent(this))

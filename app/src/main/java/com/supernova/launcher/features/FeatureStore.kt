@@ -610,6 +610,21 @@ If you change this file, tell the user. It's your soul, and they should know."""
             )
             .apply()
 
+    // The apps area's icon size relative to its cell (0.5..1.5), per
+    // widget: the icon is drawn at that share of the cell's bitmap, so
+    // every app still fits the grid at any setting.
+    @Suppress("MagicNumber")
+    fun appsAreaIconScale(context: Context, widgetId: Int): Float =
+        prefs(context).getFloat("apps_area_icon_scale_$widgetId", 1f).coerceIn(0.5f, 1.5f)
+    fun setAppsAreaIconScale(context: Context, widgetId: Int, scale: Float) =
+        prefs(context).edit().putFloat("apps_area_icon_scale_$widgetId", scale).apply()
+
+    // Whether the apps area shows app names under the icons.
+    fun appsAreaShowLabels(context: Context, widgetId: Int): Boolean =
+        prefs(context).getBoolean("apps_area_labels_$widgetId", true)
+    fun setAppsAreaShowLabels(context: Context, widgetId: Int, show: Boolean) =
+        prefs(context).edit().putBoolean("apps_area_labels_$widgetId", show).apply()
+
     // -- Safe Mode locks the system Settings app behind its code -------------
     // On by default; the Safe setup screen can untick it. A correct code
     // opens Settings for that visit only: leaving Settings (the launcher
@@ -1314,7 +1329,10 @@ If you change this file, tell the user. It's your soul, and they should know."""
         // The generated picture that belongs to the post, if it has one.
         val imageFile: String = "",
         // A picture URL the AI embedded in the post itself, if it gave one.
-        val imageUrl: String = ""
+        val imageUrl: String = "",
+        // The user's verdict on the post: 1 liked, -1 disliked, 0 no vote.
+        // The AI reads it back to write more of what the user likes.
+        val vote: Int = 0
     )
 
     fun posts(context: Context): List<AiPost> {
@@ -1325,22 +1343,76 @@ If you change this file, tell the user. It's your soul, and they should know."""
                 val o = a.getJSONObject(i)
                 AiPost(
                     o.optString("title"), o.optString("body"), o.optString("image"),
-                    o.optLong("ts"), o.optString("imageFile"), o.optString("imageUrl")
+                    o.optLong("ts"), o.optString("imageFile"), o.optString("imageUrl"),
+                    o.optInt("vote")
                 )
             }
         }.getOrDefault(emptyList())
     }
 
     fun addPost(context: Context, post: AiPost) {
-        val all = (listOf(post) + posts(context)).take(30)
+        val all = (listOf(post) + posts(context)).take(postKeepCount(context))
         val arr = JSONArray()
         all.forEach { p ->
             arr.put(
                 JSONObject().put("title", p.title).put("body", p.body).put("image", p.imagePrompt)
                     .put("ts", p.ts).put("imageFile", p.imageFile).put("imageUrl", p.imageUrl)
+                    .put("vote", p.vote)
             )
         }
         prefs(context).edit().putString("ai_posts", arr.toString()).apply()
+    }
+
+    // How many posts are kept: the newest `postKeepCount` (default 5).
+    @Suppress("MagicNumber")
+    fun postKeepCount(context: Context): Int =
+        prefs(context).getInt("ai_post_keep", 5).coerceIn(1, 50)
+    @Suppress("MagicNumber")
+    fun setPostKeepCount(context: Context, count: Int) =
+        prefs(context).edit().putInt("ai_post_keep", count.coerceIn(1, 50)).apply()
+
+    // The user's up/down vote on a post, by timestamp. Tapping the same
+    // vote again clears it; switching flips it.
+    fun setPostVote(context: Context, ts: Long, vote: Int) {
+        val all = posts(context).map { if (it.ts == ts) it.copy(vote = vote) else it }
+        writePosts(context, all)
+    }
+
+    // Removes a post (and its picture) for good.
+    fun removePost(context: Context, ts: Long) {
+        val post = posts(context).firstOrNull { it.ts == ts }
+        if (post != null && post.imageFile.isNotBlank()) {
+            runCatching { java.io.File(post.imageFile).delete() }
+        }
+        writePosts(context, posts(context).filter { it.ts != ts })
+    }
+
+    private fun writePosts(context: Context, all: List<AiPost>) {
+        val arr = JSONArray()
+        all.forEach { p ->
+            arr.put(
+                JSONObject().put("title", p.title).put("body", p.body).put("image", p.imagePrompt)
+                    .put("ts", p.ts).put("imageFile", p.imageFile).put("imageUrl", p.imageUrl)
+                    .put("vote", p.vote)
+            )
+        }
+        prefs(context).edit().putString("ai_posts", arr.toString()).apply()
+    }
+
+    // A one-line summary of the user's votes on recent posts, for the AI
+    // to read back when writing new ones ("liked X, disliked Y").
+    fun postVoteSummary(context: Context): String {
+        val all = posts(context)
+        val liked = all.filter { it.vote > 0 }.take(3).joinToString("; ") { it.title }
+        val disliked = all.filter { it.vote < 0 }.take(3).joinToString("; ") { it.title }
+        if (liked.isBlank() && disliked.isBlank()) return ""
+        return buildString {
+            if (liked.isNotBlank()) append("The user liked posts like: $liked.")
+            if (disliked.isNotBlank()) {
+                if (liked.isNotBlank()) append(' ')
+                append("The user did not like posts like: $disliked.")
+            }
+        }
     }
 
     fun postImagesDir(context: Context): java.io.File =
@@ -1593,7 +1665,7 @@ If you change this file, tell the user. It's your soul, and they should know."""
 
     fun notifyAi(context: Context, title: String, body: String, id: Int = 4101) {
         ensureChannel(context)
-        val intent = android.content.Intent(context, AiActivity::class.java)
+        val intent = AiActivity.newTaskIntent(context)
         val pi = android.app.PendingIntent.getActivity(
             context, id, intent,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE

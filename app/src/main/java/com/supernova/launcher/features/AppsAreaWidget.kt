@@ -153,6 +153,11 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         val iconCapPx = iconCapFor(apps.size, smallIcons)
         val iconPx = (cellDp * density * ICON_CELL_FRACTION * iconScale).toInt()
             .coerceIn(MIN_ICON_PX, iconCapPx)
+        // The widget's own icon-size setting, as a share of the cell the
+        // icon is drawn at (padding baked into the bitmap, so the grid
+        // itself never changes), and whether names show under the icons.
+        val iconFraction = FeatureStore.appsAreaIconScale(context, id).coerceAtMost(1f)
+        val showLabels = FeatureStore.appsAreaShowLabels(context, id)
         val chunks = apps.chunked(cols)
         chunks.forEachIndexed { rowIndex, rowApps ->
             val row = RemoteViews(context.packageName, R.layout.widget_apps_area_row)
@@ -164,7 +169,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             rowApps.forEach { app ->
                 row.addView(
                     R.id.widget_apps_area_row_root,
-                    appCell(context, app, id, iconPx, labelsOnly)
+                    appCell(context, app, id, iconPx, labelsOnly, iconFraction, showLabels)
                 )
             }
             if (lastRowPad > 0f) {
@@ -175,12 +180,15 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     }
 
     // One app's cell: its label, its icon, and the tap that opens it.
+    @Suppress("LongParameterList")
     private fun appCell(
         context: Context,
         app: CarouselApp,
         id: Int,
         iconPx: Int,
-        labelsOnly: Boolean
+        labelsOnly: Boolean,
+        iconFraction: Float,
+        showLabels: Boolean
     ): RemoteViews {
         val cell = RemoteViews(context.packageName, R.layout.widget_apps_area_cell)
         val label = runCatching {
@@ -189,8 +197,13 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             ).loadLabel(context.packageManager).toString()
         }.getOrDefault(app.packageName)
         cell.setTextViewText(R.id.widget_apps_area_label, label)
+        // Names off: the icon takes the whole cell (its height weight
+        // redistributes once the label is gone).
+        if (!showLabels) cell.setViewVisibility(R.id.widget_apps_area_label, View.GONE)
         if (!labelsOnly) {
-            cell.setImageViewBitmap(R.id.widget_apps_area_icon, iconBitmap(context, app, iconPx))
+            cell.setImageViewBitmap(
+                R.id.widget_apps_area_icon, iconBitmap(context, app, iconPx, iconFraction)
+            )
         }
         runCatching {
             cell.setOnClickPendingIntent(
@@ -229,7 +242,13 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     }
 
     @Suppress("ReturnCount")
-    private fun iconBitmap(context: Context, app: CarouselApp, sizePx: Int): Bitmap {
+    private fun iconBitmap(context: Context, app: CarouselApp, sizePx: Int, fraction: Float): Bitmap {
+        // The icon is drawn at `fraction` of the bitmap, centred: the
+        // transparent padding is what makes the widget's icon-size
+        // setting visible without ever changing the grid or the parcel
+        // size. (A fraction above 1 just fills the cell.)
+        val drawPx = (sizePx * fraction).toInt().coerceAtLeast(1)
+        val offset = (sizePx - drawPx) / 2
         // The home screen's own rendering first — icon pack, themed
         // icons, shape and per-app custom icons included. The catalog
         // hands out drawables that can be blank placeholders while the
@@ -246,25 +265,31 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
                 LaunchableApp(app.packageName, app.className, app.label)
             )
         }.getOrNull()
-        val fromHome = home?.let { runCatching { rasterizeDrawable(it, sizePx) }.getOrNull() }
+        val fromHome = home?.let {
+            runCatching { rasterizeDrawable(it, sizePx, offset, drawPx) }.getOrNull()
+        }
         if (fromHome != null && hasVisiblePixel(fromHome)) return fromHome
         val raw = runCatching {
             context.packageManager.getActivityIcon(
                 ComponentName(app.packageName, app.className)
             )
         }.getOrNull()
-        val fromRaw = raw?.let { runCatching { rasterizeDrawable(it, sizePx) }.getOrNull() }
+        val fromRaw = raw?.let {
+            runCatching { rasterizeDrawable(it, sizePx, offset, drawPx) }.getOrNull()
+        }
         if (fromRaw != null && hasVisiblePixel(fromRaw)) return fromRaw
-        return monogram(context, app, sizePx)
+        return monogram(context, app, sizePx, drawPx)
     }
 
     private fun rasterizeDrawable(
         drawable: android.graphics.drawable.Drawable,
-        sizePx: Int
+        sizePx: Int,
+        offsetPx: Int,
+        drawPx: Int
     ): Bitmap {
         val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        drawable.setBounds(0, 0, sizePx, sizePx)
+        drawable.setBounds(offsetPx, offsetPx, offsetPx + drawPx, offsetPx + drawPx)
         drawable.draw(canvas)
         return out
     }
@@ -289,22 +314,25 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     // The monogram fallback: the app's initial on an accent disc, used when
     // neither the rendered nor the raw icon produced any pixels.
     @Suppress("MagicNumber")
-    private fun monogram(context: Context, app: CarouselApp, sizePx: Int): Bitmap {
+    private fun monogram(
+        context: Context, app: CarouselApp, sizePx: Int, drawPx: Int
+    ): Bitmap {
         val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        // Monogram fallback: the app's initial on an accent disc.
+        // Monogram fallback: the app's initial on an accent disc, at the
+        // same inset share as a real icon.
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
         val accent = runCatching {
             androidx.core.content.ContextCompat.getColor(context, com.supernova.launcher.R.color.accent)
         }.getOrDefault(0xFF7C8CFF.toInt())
         paint.color = accent
-        canvas.drawCircle(sizePx / 2f, sizePx / 2f, sizePx / 2f, paint)
+        canvas.drawCircle(sizePx / 2f, sizePx / 2f, drawPx / 2f, paint)
         paint.color = android.graphics.Color.WHITE
         paint.textAlign = android.graphics.Paint.Align.CENTER
-        paint.textSize = sizePx * 0.5f
+        paint.textSize = drawPx * 0.5f
         paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
         val letter = app.label.trim().firstOrNull()?.uppercase() ?: "?"
-        canvas.drawText(letter, sizePx / 2f, sizePx / 2f + sizePx * 0.18f, paint)
+        canvas.drawText(letter, sizePx / 2f, sizePx / 2f + drawPx * 0.18f, paint)
         return out
     }
 

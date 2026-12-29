@@ -67,6 +67,8 @@ class AiActivity : AppCompatActivity() {
     private var dotsAnimator: android.animation.ObjectAnimator? = null
     private var agentJob: Job? = null
     private var agentRunning: Boolean = false
+    // The last instruction the agent ran, so "try again" can re-run it.
+    private var lastAgentInstruction: String? = null
     private lateinit var stopTaskButton: android.widget.TextView
     private var resumed: Boolean = false
 
@@ -2015,10 +2017,29 @@ class AiActivity : AppCompatActivity() {
             .containsMatchIn(words.take(6).joinToString(" "))
     }
 
+    // A plain "try again" / "retry" / "do it again" — the user wants the last
+    // agent task run once more, not a chat answer.
+    private fun isRetryRequest(text: String): Boolean {
+        val t = text.trim().lowercase().trimEnd('.', '!', '?')
+        if (t.isEmpty()) return false
+        return t in setOf(
+            "again", "try again", "retry", "redo", "do it again", "do that again",
+            "run it again", "try that again", "one more time", "again please",
+            "try it again", "go again", "run that again"
+        ) || t.startsWith("try again") || t.startsWith("retry")
+    }
+
     private fun sendText(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() && pendingAttachment == null) return
         input.text = null
+        // "Try again" after a task that failed or was stopped re-runs that
+        // task, instead of chatting about it.
+        val lastTask = lastAgentInstruction
+        if (lastTask != null && isRetryRequest(text)) {
+            runAgent(lastTask, display = "Try again: $lastTask")
+            return
+        }
         val mode = if (inputMode == InputMode.AUTO) {
             if (looksLikeTask(text)) InputMode.AGENT else InputMode.CHAT
         } else inputMode
@@ -2398,7 +2419,7 @@ class AiActivity : AppCompatActivity() {
     @Suppress("MagicNumber")
     // Arming the agent UI for a fresh task: panel, stop button, the
     // Thinking button's setting, and a clean expansion state.
-    private fun armAgentUi(instruction: String) {
+    private fun armAgentUi(instruction: String, display: String = instruction) {
         AgentControl.stopRequested = false
         agentRunning = true
         val panelOn = FeatureStore.agentPanelEnabled(this)
@@ -2414,11 +2435,13 @@ class AiActivity : AppCompatActivity() {
         }
         liveStatus.text = "Starting agent..."
         setThinking(true)
-        appendUser(instruction)
+        appendUser(display)
     }
 
-    private fun runAgent(instruction: String) {
-        armAgentUi(instruction)
+    @Suppress("CyclomaticComplexMethod")
+    private fun runAgent(instruction: String, display: String = instruction) {
+        lastAgentInstruction = instruction
+        armAgentUi(instruction, display)
         refreshMessages()
         messagesScroll?.scrollTo(0, 0)
         agentJob?.cancel()
@@ -2445,7 +2468,16 @@ class AiActivity : AppCompatActivity() {
                     if (lastSay.isNotBlank()) lastSay
                     else "The agent could not finish: ${it.message ?: "unknown error"}"
                 }
-                if (closing.isNotBlank()) appendAssistant(closing)
+                // A task that failed or ran out of steps invites a retry: say
+                // "try again" and it runs the same instruction once more.
+                val failed = result.isFailure || "ran out of steps" in closing ||
+                    closing.startsWith("The agent stopped") || closing.startsWith("I ran out")
+                if (closing.isNotBlank()) {
+                    appendAssistant(
+                        if (failed) "$closing\n\nSay \"try again\" and I will run that task once more."
+                        else closing
+                    )
+                }
                 // The agent may have changed my avatar (or name) on the way.
                 refreshHeader()
                 if (!resumed) FeatureStore.notifyAi(this@AiActivity, "Agent finished", closing)
@@ -3115,7 +3147,49 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
-    @Suppress("LongMethod")
+    // "Feed posts kept: last N" — preset counts plus a custom number, for
+    // the feed posts the AI keeps before the oldest drop off.
+    @Suppress("MagicNumber")
+    private fun addPostKeepSetting(column: LinearLayout) {
+        // The button's own click refreshes its label, so the listener is
+        // attached after the val exists (a lambda inside the initializer
+        // could not reference it — a forward reference).
+        val postKeep = NovaUi.button(this,
+            "Feed posts kept: last ${FeatureStore.postKeepCount(this)}") { }
+        postKeep.setOnClickListener {
+            val counts = listOf(3, 5, 10, 20)
+            NovaUi.menu(this, "Feed posts kept", counts.map { "Last $it" } + "Custom…") { which ->
+                if (which < counts.size) {
+                    FeatureStore.setPostKeepCount(this, counts[which])
+                    postKeep.text = "Feed posts kept: last ${FeatureStore.postKeepCount(this)}"
+                } else {
+                    val field = NovaUi.input(this, "How many posts to keep (1 to 50)")
+                    field.inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    val col = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(field)
+                        addView(NovaUi.button(this@AiActivity, "Keep") {
+                            val n = field.text?.toString()?.toIntOrNull()
+                            if (n != null && n in 1..50) {
+                                FeatureStore.setPostKeepCount(this@AiActivity, n)
+                                postKeep.text =
+                                    "Feed posts kept: last ${FeatureStore.postKeepCount(this@AiActivity)}"
+                            } else {
+                                toast("Enter a number from 1 to 50.")
+                            }
+                        })
+                    }
+                    NovaUi.dialog(this, "Custom keep count", col)
+                }
+            }
+        }
+        column.addView(postKeep)
+        column.addView(NovaUi.body(this,
+            "Older posts drop off automatically once this many are kept. Like or dislike a post " +
+                "and I write more of what you like.", 13f))
+    }
+
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
     private fun showAiSettings() {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         column.addView(NovaUi.body(this,
@@ -3194,6 +3268,7 @@ class AiActivity : AppCompatActivity() {
         column.addView(NovaUi.body(this,
             "On (the default): while you type, the message box sits right above the keyboard. " +
                 "Off: the whole screen pans up instead.", 13f))
+        addPostKeepSetting(column)
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -3726,6 +3801,12 @@ class AiActivity : AppCompatActivity() {
                         append(digest)
                         append("\n")
                     }
+                    val votes = FeatureStore.postVoteSummary(this@AiActivity)
+                    if (votes.isNotBlank()) {
+                        append(votes).append(" ")
+                        append("Write this post in the style of what the user liked and away from ")
+                        append("what they did not like.\n")
+                    }
                     append("Reply in exactly this format:\nTITLE: <one line title>\nBODY: <the post>\nIMAGE_URL: <a direct URL of an image from the internet that fits the post, or blank if you do not know one>\nIMAGE: <one line describing an image that fits the post>")
                 }
                 val raw = AiEngine.askOnce(this@AiActivity, prompt).getOrElse {
@@ -3894,6 +3975,15 @@ class AiActivity : AppCompatActivity() {
         const val EXTRA_CHAT_ID = "nova_chat_id"
         // Open with the agent's Thinking panel up (the overlay's Thinking button).
         const val EXTRA_OPEN_THINKING = "nova_open_thinking"
+
+        // Strata AI in its own task, so it gets its own card on the system's
+        // recent-apps (overview) screen. Launched into the caller's task — the
+        // launcher's home task, which has no recents card of its own — the chat
+        // would never surface in recents; its own taskAffinity plus NEW_TASK
+        // gives it a task of its own to show there.
+        fun newTaskIntent(context: Context): Intent =
+            Intent(context, AiActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 }
 

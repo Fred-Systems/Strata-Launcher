@@ -20,16 +20,23 @@ object SafeRecents {
 
     private const val SNAPSHOT_WINDOW_MS = 7L * 24 * 60 * 60 * 1000
     private const val OPEN_WAIT_MS = 800L
-    private const val SWIPE_WAIT_MS = 450L
-    private const val MAX_CLEAR_ROUNDS = 40
+    private const val SWIPE_WAIT_MS = 600L
+    private const val MAX_CLEAR_ROUNDS = 60
     private const val MAX_SNAPSHOT = 24
     private const val RELAUNCH_PAUSE_MS = 180L
-    private const val SWIPE_OFF_FRACTION = 0.25f
-    private const val SWIPE_DURATION_MS = 120L
+    private const val SWIPE_OFF_FRACTION = 0.3f
+    private const val SWIPE_DURATION_MS = 100L
     private const val CENTER_FRACTION = 0.5f
-    // Bounds-free rounds in a row before giving up: recents screens that
-    // expose no clickable cards still dismiss from the centre.
-    private const val EMPTY_STREAK_LIMIT = 3
+    // Bounds-free rounds in a row before the screen counts as empty: the
+    // first few rounds give a slow recents screen time to draw its cards,
+    // and the verification pass reopens recents once more to be sure.
+    private const val EMPTY_STREAK_LIMIT = 4
+    // Whole clear attempts before giving up: each one reopens recents from
+    // scratch, so a screen that misbehaved once gets more than one go.
+    private const val MAX_CLEAR_ATTEMPTS = 3
+    // Pause between verification rescans, and the backoff added per retry.
+    private const val VERIFY_POLL_MS = 250L
+    private const val RETRY_BACKOFF_MS = 200L
 
     fun hasUsageAccess(context: Context): Boolean {
         val ops = context.getSystemService(AppOpsManager::class.java) ?: return false
@@ -99,17 +106,36 @@ object SafeRecents {
         runCatching { SupernovaAccessibilityService.goHome() }
     }
 
+    // Clearing has to land every time, on every recents screen: the whole
+    // pass is retried, and once it looks empty it is verified by reopening
+    // recents and rescanning — a screen that only half-cleared (or never
+    // opened) gets another full go instead of being left with tasks in it.
     private suspend fun clearViaRecents(context: Context) {
-        val metrics = context.resources.displayMetrics
-        if (!SupernovaAccessibilityService.showRecents()) return
-        delay(OPEN_WAIT_MS)
-        // Some recents screens offer a "Clear all" button: take it when
-        // it's there. Otherwise fling cards off the top one by one — a
-        // fast fling (short duration) is what dismisses; a slow drag
-        // just moves the card and snaps back.
-        if (clearAllViaButton()) {
+        repeat(MAX_CLEAR_ATTEMPTS) { attempt ->
+            if (clearRecentsOnce(context) && verifyEmpty()) {
+                SupernovaAccessibilityService.goHome()
+                return
+            }
+            // The screen may have been mid-animation, or the gesture
+            // misfired: reopen and try the whole thing again.
             SupernovaAccessibilityService.goHome()
-            return
+            delay(OPEN_WAIT_MS + (attempt + 1) * RETRY_BACKOFF_MS)
+        }
+        SupernovaAccessibilityService.goHome()
+    }
+
+    // One full pass: open recents, take "Clear all" when it's there, else
+    // fling cards off the top one by one (a fast fling dismisses; a slow
+    // drag just moves the card and snaps back). True when the pass ended
+    // with no task cards in sight.
+    @Suppress("ReturnCount", "MagicNumber")
+    private suspend fun clearRecentsOnce(context: Context): Boolean {
+        val metrics = context.resources.displayMetrics
+        if (!SupernovaAccessibilityService.showRecents()) return false
+        delay(OPEN_WAIT_MS)
+        if (clearAllViaButton()) {
+            delay(SWIPE_WAIT_MS)
+            return true
         }
         var emptyStreak = 0
         repeat(MAX_CLEAR_ROUNDS) {
@@ -117,7 +143,7 @@ object SafeRecents {
             val first = bounds.firstOrNull()
             if (first == null) {
                 emptyStreak++
-                if (emptyStreak >= EMPTY_STREAK_LIMIT) return@repeat
+                if (emptyStreak >= EMPTY_STREAK_LIMIT) return true
             } else {
                 emptyStreak = 0
             }
@@ -127,13 +153,37 @@ object SafeRecents {
                 cx, cy, cx, -metrics.heightPixels * SWIPE_OFF_FRACTION, SWIPE_DURATION_MS
             )
             delay(SWIPE_WAIT_MS)
-            if (clearAllViaButton()) return@repeat
+            if (clearAllViaButton()) return true
         }
-        SupernovaAccessibilityService.goHome()
+        return false
     }
 
+    // Reopen recents and confirm no task cards remain. False when the
+    // screen still shows tasks (or won't open), so the caller retries.
+    @Suppress("ReturnCount", "MagicNumber")
+    private suspend fun verifyEmpty(): Boolean {
+        if (!SupernovaAccessibilityService.showRecents()) return false
+        delay(OPEN_WAIT_MS)
+        clearAllViaButton()
+        delay(SWIPE_WAIT_MS)
+        var emptyStreak = 0
+        repeat(EMPTY_STREAK_LIMIT + 2) {
+            if (SupernovaAccessibilityService.recentsTaskBounds().isEmpty()) emptyStreak++
+            else emptyStreak = 0
+            if (emptyStreak >= EMPTY_STREAK_LIMIT) return true
+            delay(VERIFY_POLL_MS)
+        }
+        return SupernovaAccessibilityService.recentsTaskBounds().isEmpty()
+    }
+
+    // The recents screen's own "clear everything" button, whatever the
+    // ROM calls it. An empty tapText hit (a label that matches nothing)
+    // simply moves on to the next wording.
     private fun clearAllViaButton(): Boolean {
-        for (label in listOf("Clear all", "Close all", "Remove all", "Clear")) {
+        for (label in listOf(
+            "Clear all", "Close all", "Remove all", "Dismiss all",
+            "Delete all", "Clear", "Close"
+        )) {
             if (SupernovaAccessibilityService.tapText(label)) return true
         }
         return false

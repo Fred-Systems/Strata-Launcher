@@ -288,6 +288,7 @@ class ZmanimWidgetService : android.widget.RemoteViewsService() {
 
 // Current weather with a condition icon and the coming hours, from the
 // user's location (Open-Meteo, free). Tap refreshes (or asks Location).
+@Suppress("TooManyFunctions")
 class WeatherWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
@@ -393,10 +394,20 @@ class WeatherWidgetProvider : AppWidgetProvider() {
                     // optional custom color; picture modes fill the widget
                     // edge-to-edge and the host clips them to the same radius.
                     val bgMode = FeatureStore.weatherWidgetMode(context, id)
-                    if (bgMode == 2 && weather != null) {
-                        val live = liveBackdropBitmap(context, weather)
-                        if (live != null) {
-                            views.setImageViewBitmap(R.id.widget_weather_bg, live)
+                    if (weather != null && (bgMode == 2 || bgMode == 3)) {
+                        // Mode 3 ("Wallpaper"): the weather wallpaper photo on
+                        // its own, edge to edge, with no live effects drawn
+                        // over it. Mode 2 ("Live weather"): the same photo with
+                        // the current weather (rain, snow, clouds) drawn over
+                        // it. Both fill the widget; the host clips them to the
+                        // corner radius with no plate or border.
+                        val shot = if (bgMode == 3) {
+                            staticBackdropBitmap(context, weather)
+                        } else {
+                            liveBackdropBitmap(context, weather)
+                        }
+                        if (shot != null) {
+                            views.setImageViewBitmap(R.id.widget_weather_bg, shot)
                             views.setViewVisibility(R.id.widget_weather_bg, View.VISIBLE)
                         } else {
                             views.setImageViewResource(R.id.widget_weather_bg, weatherBackground(weather.condition))
@@ -478,6 +489,17 @@ class WeatherWidgetProvider : AppWidgetProvider() {
     // fog bands, stars, sun glow). Regenerated each update with a seed
     // that changes every quarter hour, so it visibly moves between
     // refreshes while staying one still bitmap for RemoteViews.
+    // The weather wallpaper photo on its own — no live rain, snow or cloud
+    // effects drawn over it. The plain "Wallpaper" background mode, and the
+    // same capped-under-the-binder-limit bitmap the live mode starts from.
+    private fun staticBackdropBitmap(
+        context: Context,
+        weather: GeoWeather.Weather
+    ): android.graphics.Bitmap? {
+        val file = WeatherWallpapers.resolveFile(context, weather.code)
+        return WeatherWallpapers.weatherBitmap(context, file, LIVE_BITMAP_W, LIVE_BITMAP_H)
+    }
+
     private fun liveBackdropBitmap(context: Context, weather: GeoWeather.Weather): android.graphics.Bitmap? {
         val file = WeatherWallpapers.resolveFile(context, weather.code)
         // Capped well under the ~1MB binder parcel: a 720x520 ARGB bitmap

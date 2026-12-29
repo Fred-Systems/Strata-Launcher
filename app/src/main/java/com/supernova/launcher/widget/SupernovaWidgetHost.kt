@@ -404,12 +404,17 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
 
     private val appsPickup = Runnable {
         if (appsStealing) return@Runnable
-        val slop = touchSlop * 2
-        if (abs(appsCurRawX - appsDownRawX) > slop || abs(appsCurRawY - appsDownRawY) > slop) {
-            return@Runnable
-        }
         val cells = appsAreaCells()
         val index = cellIndexAt(appsDownRawX, appsDownRawY, cells)
+        // A held finger wanders a few pixels (small screens drift a lot):
+        // the hold takes as long as the pointer is still over the app it
+        // came down on. The old distance-from-down check aborted most
+        // real holds, and the lift then fired the cell's tap — the app
+        // opened and no menu or drag ever appeared. Over another cell
+        // it was a swipe, not a hold, and stays one.
+        if (index < 0 || cellIndexAt(appsCurRawX, appsCurRawY, cells) != index) {
+            return@Runnable
+        }
         val cell = cells.getOrNull(index) ?: return@Runnable
         // The launcher takes it: its menu shows at once, and moving the
         // finger turns that into a real drag (its dispatch sees the events

@@ -43,6 +43,7 @@ class AppsAreaConfigActivity : AppCompatActivity() {
             "Tick the apps that live in this area. They resize to fit the widget at any size, and " +
                 "draw with your home-screen icon look (shape, icon pack and each app's own Edit). " +
                 "On the widget itself, hold an app and move it to rearrange them."))
+        addDisplaySettings(root)
         filter = EditText(this).apply {
             hint = "Search apps..."
             setSingleLine(true)
@@ -65,6 +66,57 @@ class AppsAreaConfigActivity : AppCompatActivity() {
             override fun afterTextChanged(s: android.text.Editable?) = Unit
         })
         load()
+    }
+
+    // Icon size (relative to each cell) and app names, applied at once:
+    // the grid itself never changes, so every app always fits.
+    @Suppress("MagicNumber")
+    private fun addDisplaySettings(root: LinearLayout) {
+        val showNames = CheckBox(this).apply {
+            text = "Show app names"
+            isChecked = FeatureStore.appsAreaShowLabels(this@AppsAreaConfigActivity, widgetId)
+            setTextColor(NovaUi.primaryText(this@AppsAreaConfigActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setAppsAreaShowLabels(this@AppsAreaConfigActivity, widgetId, checked)
+                AppsAreaWidgetProvider.refresh(this@AppsAreaConfigActivity, widgetId)
+            }
+        }
+        root.addView(showNames)
+        root.addView(NovaUi.body(this,
+            "Off: icons only, with no names under them.", 13f))
+        fun pctLabel(pct: Int) = "Icon size: $pct%"
+        val sizeLabel = NovaUi.body(this,
+            pctLabel((FeatureStore.appsAreaIconScale(this, widgetId) * PERCENT).toInt()), 13f)
+        val sizeBar = android.widget.SeekBar(this).apply {
+            max = ICON_SIZE_MAX_PCT - ICON_SIZE_MIN_PCT
+            progress = (FeatureStore.appsAreaIconScale(this@AppsAreaConfigActivity, widgetId) *
+                PERCENT).toInt() - ICON_SIZE_MIN_PCT
+        }
+        sizeBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) sizeLabel.text = pctLabel(progress + ICON_SIZE_MIN_PCT)
+            }
+
+            override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
+
+            override fun onStopTrackingTouch(bar: android.widget.SeekBar?) {
+                val pct = (bar?.progress ?: 0) + ICON_SIZE_MIN_PCT
+                FeatureStore.setAppsAreaIconScale(
+                    this@AppsAreaConfigActivity, widgetId, pct / PERCENT.toFloat()
+                )
+                AppsAreaWidgetProvider.refresh(this@AppsAreaConfigActivity, widgetId)
+            }
+        })
+        root.addView(sizeLabel)
+        root.addView(sizeBar)
+        root.addView(NovaUi.body(this,
+            "Bigger or smaller icons. Every app still fits the widget at any size.", 13f))
+    }
+
+    private companion object {
+        const val ICON_SIZE_MIN_PCT = 50
+        const val ICON_SIZE_MAX_PCT = 150
+        const val PERCENT = 100
     }
 
     private data class Row(val app: CarouselApp, val icon: Drawable?)

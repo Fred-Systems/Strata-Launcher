@@ -66,6 +66,7 @@ class FeedController(
     // it is in. Set by the activity, which owns the window.
     var wallpaperBlur: WindowBlur.Source? = null
 
+    @Suppress("TooManyFunctions")
     interface Host {
         fun onOpenSearch()
 
@@ -85,6 +86,10 @@ class FeedController(
 
         // Discuss an AI-written post with the assistant.
         fun discussAiPost(post: com.supernova.launcher.features.FeatureStore.AiPost)
+
+        // The user's up/down vote on a post, and removing a post for good.
+        fun voteAiPost(ts: Long, vote: Int)
+        fun deleteAiPost(ts: Long)
 
         // The empty page goes straight to either kind of card.
         fun addWidgetCard()
@@ -109,6 +114,8 @@ class FeedController(
             onOpenEvent = { id -> host.openCalendarEvent(id) },
             onOpenContact = { contact, view -> host.openContact(contact, view) },
             onDiscussPost = { post -> host.discussAiPost(post) },
+            onVotePost = { ts, vote -> host.voteAiPost(ts, vote) },
+            onDeletePost = { ts -> host.deleteAiPost(ts) },
             onFeedSettings = { host.openFeedSettings() },
             onAddWidget = { host.addWidgetCard() },
             onAddShortcuts = { host.addShortcutsCard() },

@@ -1497,7 +1497,7 @@ class LauncherActivity :
         }
         binding.cornerAiButton.setOnClickListener {
             runCatching {
-                startActivity(Intent(this, com.supernova.launcher.features.AiActivity::class.java))
+                startActivity(com.supernova.launcher.features.AiActivity.newTaskIntent(this))
             }
         }
         setupCornerDrag(binding.cornerSafeButton, safe = true)
@@ -1829,6 +1829,13 @@ class LauncherActivity :
                             append("events or details:\n")
                             append(digest)
                             append("\n")
+                        }
+                        val votes = com.supernova.launcher.features.FeatureStore
+                            .postVoteSummary(this@LauncherActivity)
+                        if (votes.isNotBlank()) {
+                            append(votes).append(" ")
+                            append("Write this post in the style of what the user liked and away from ")
+                            append("what they did not like.\n")
                         }
                         append("Reply in exactly this format:\n")
                         append("TITLE: <one line title>\n")
@@ -2704,7 +2711,8 @@ class LauncherActivity :
                     post: com.supernova.launcher.features.FeatureStore.AiPost
                 ) {
                     startActivity(
-                        Intent(this@LauncherActivity, com.supernova.launcher.features.AiActivity::class.java)
+                        com.supernova.launcher.features.AiActivity
+                            .newTaskIntent(this@LauncherActivity)
                             .putExtra(
                                 com.supernova.launcher.features.AiActivity.EXTRA_ASK,
                                 "Let's discuss this post.\n\n${post.title}\n\n${post.body}"
@@ -2714,6 +2722,18 @@ class LauncherActivity :
                                 post.title.take(40)
                             )
                     )
+                }
+
+                override fun voteAiPost(ts: Long, vote: Int) {
+                    com.supernova.launcher.features.FeatureStore.setPostVote(
+                        this@LauncherActivity, ts, vote
+                    )
+                    if (::feed.isInitialized) feed.rebindCards()
+                }
+
+                override fun deleteAiPost(ts: Long) {
+                    com.supernova.launcher.features.FeatureStore.removePost(this@LauncherActivity, ts)
+                    if (::feed.isInitialized) feed.rebindCards()
                 }
 
                 override fun addWidgetCard() = cards.addWidget()
@@ -5094,12 +5114,14 @@ class LauncherActivity :
                         val modeLabel = when (modeNow) {
                             0 -> if (customNow != null) "Custom color" else "Standard"
                             2 -> "Live weather"
+                            3 -> "Wallpaper"
                             else -> "Weather picture"
                         }
                         menu.addRow("Background ($modeLabel)", R.drawable.ic_menu_edit) {
                             val modes = listOf(
                                 0 to "Standard",
                                 1 to "Weather picture",
+                                3 to "Wallpaper (photo, no effects)",
                                 2 to "Live weather (moving rain, snow, clouds)"
                             )
                             com.supernova.launcher.features.NovaUi.menu(
@@ -5107,8 +5129,8 @@ class LauncherActivity :
                             ) { which ->
                                 com.supernova.launcher.features.FeatureStore
                                     .setWeatherWidgetMode(this, weatherWidgetId, modes[which].first)
-                                // One of the three weather backgrounds takes
-                                // over again: a custom colour overruled the
+                                // One of the weather backgrounds takes over
+                                // again: a custom colour overruled the
                                 // standard card only until now.
                                 com.supernova.launcher.features.FeatureStore
                                     .setWidgetBgColor(this, weatherWidgetId, null)

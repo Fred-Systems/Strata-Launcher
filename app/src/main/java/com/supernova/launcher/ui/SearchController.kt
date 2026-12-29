@@ -793,7 +793,8 @@ class SearchController(
         onAskAi = { query ->
             runLogged("ask ai") {
                 binding.root.context.startActivity(
-                    Intent(binding.root.context, com.supernova.launcher.features.AiActivity::class.java)
+                    com.supernova.launcher.features.AiActivity
+                        .newTaskIntent(binding.root.context)
                         .putExtra(com.supernova.launcher.features.AiActivity.EXTRA_ASK, query)
                 )
             }
