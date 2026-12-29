@@ -635,6 +635,32 @@ If you change this file, tell the user. It's your soul, and they should know."""
         prefs(context).edit()
             .putInt("apps_area_frost_$widgetId", level.coerceIn(0, 100)).apply()
 
+    // -- Code in chat ---------------------------------------------------------
+    // Code blocks are colour-coded by default; the user can turn the colouring
+    // off in AI settings (it then shows as plain monospace).
+    fun codeHighlighting(context: Context): Boolean =
+        prefs(context).getBoolean("ai_code_highlight", true)
+    fun setCodeHighlighting(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("ai_code_highlight", on).apply()
+
+    // -- Widget corners -------------------------------------------------------
+    // Whether every widget (third party included) is clipped to the same
+    // Strata corner radius by default. Off: only the per-widget pick applies
+    // and third-party widgets keep their own shape.
+    fun widgetCornersAll(context: Context): Boolean =
+        prefs(context).getBoolean("widget_corners_all", true)
+    fun setWidgetCornersAll(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("widget_corners_all", on).apply()
+
+    // -- Safe Mode ------------------------------------------------------------
+    // Clear the notification shade in the background on entering Safe Mode
+    // (needs the notification listener), so a locked-down phone starts clean
+    // without waiting on the user.
+    fun safeClearNotifications(context: Context): Boolean =
+        prefs(context).getBoolean("safe_clear_notifications", false)
+    fun setSafeClearNotifications(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("safe_clear_notifications", on).apply()
+
     // -- Safe Mode locks the system Settings app behind its code -------------
     // On by default; the Safe setup screen can untick it. A correct code
     // opens Settings for that visit only: leaving Settings (the launcher
@@ -1407,6 +1433,18 @@ If you change this file, tell the user. It's your soul, and they should know."""
             )
         }
         prefs(context).edit().putString("ai_posts", arr.toString()).apply()
+    }
+
+    // What the most recent posts already covered (their topics and pictures),
+    // so the next post is written about something else and with a different
+    // image. One line per recent post.
+    fun recentPostTopics(context: Context): String {
+        val recent = posts(context).take(4)
+        if (recent.isEmpty()) return ""
+        return recent.joinToString("\n") { p ->
+            val img = p.imageUrl.ifBlank { p.imagePrompt }.ifBlank { "none" }
+            "- ${p.title} [picture: $img]"
+        }
     }
 
     // A one-line summary of the user's votes on recent posts, for the AI

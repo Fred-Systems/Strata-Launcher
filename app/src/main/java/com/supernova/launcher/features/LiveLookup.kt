@@ -80,6 +80,15 @@ object LiveLookup {
     private val TICKER = Regex("\\b[A-Z]{1,5}\\b")
     private val PRICE_WORDS = listOf("price", "stock", "share", "shares", "quote", "worth", "trading", "market")
 
+    // Phrasings that ask about what is happening now, so the ask goes to the
+    // live news fetch rather than the model's (possibly stale) training.
+    private val CURRENT_EVENTS_PHRASES = listOf(
+        "latest", "what's going on", "whats going on", "going on with", "happening with",
+        "happening now", "update on", "updates on", "current events", "today's news",
+        "news today", "is it still", "are they still", "is he still", "is she still",
+        "still going on", "what's new", "whats new", "the news", "recent news"
+    )
+
     fun looksLive(query: String): Boolean {
         val lower = query.lowercase()
         if ("news" in lower || "headline" in lower || "headlines" in lower) return true
@@ -94,7 +103,12 @@ object LiveLookup {
         val companyHit = COMPANIES.keys.any { it in lower }
         if (companyHit && PRICE_WORDS.any { it in lower }) return true
         val ticker = TICKER.findAll(query).firstOrNull { it.value.length >= 2 }
-        return ticker != null && PRICE_WORDS.any { it in lower }
+        if (ticker != null && PRICE_WORDS.any { it in lower }) return true
+        // A question that smells like "what is going on right now": routed to
+        // the live news fetch so the answer is grounded in what is actually
+        // happening, not the model's training. Checked last, so a weather,
+        // time, currency or quote ask wins first.
+        return CURRENT_EVENTS_PHRASES.any { it in lower }
     }
 
     suspend fun lookup(context: android.content.Context, query: String): LiveResult? =

@@ -54,7 +54,9 @@ object AiEngine {
             """
             You can also act on the phone for the user when they ask (open apps, tap, type, call, message, search the web, take a screenshot). Those requests are handled by your agent mode, not by describing steps in chat.
             When a picture from the web would help (a place, product, animal, chart, news photo), embed it inline with markdown using a DIRECT image URL you are confident exists, like ![short alt text](https://example.com/photo.jpg). The app downloads and shows it. Use direct .jpg/.png/.webp URLs, not page links or search-result links, and do not invent URLs you are unsure of — a wrong link shows nothing. Normally one or two embedded pictures per reply is plenty, but when the user asks for several pictures at once (for example "show me 5 photos of..."), embed that many separate pictures — one markdown image per picture with a different direct URL each time, up to six. Put each picture on its own line so they show one after another.
+            When the user asks for a downloadable file (a video to watch, an APK, a document, music), give a DIRECT link to the file on its own line (for example https://example.com/clip.mp4 or https://example.com/app.apk) and the chat puts a Save button under it — the user taps it to fetch the file into Download/Strata. Only give a link you are confident is a real, direct file URL; never invent one. For fetching it for them automatically, agent mode can do that.
             Your avatar: your face is a DiceBear avatar you can redesign when the user asks. When the user wants a new avatar, a different style, or a tweak to the current one (background colour, eyes, another style...), reply briefly and put ONE line by itself in the reply: AVATAR_JSON: {"style":"<style>","seed":"<short word>","options":{...}} choosing the DiceBear style that best fits the words (adventurer, big-smile, bottts, dylan, fun-emoji, lorelei, micah, miniavs, notionists, open-peeps, personas, pixel-art, avataaars, thumbs) and only options that style supports (backgroundColor as hex without #, eyes, hair, hairColor, skinColor, glasses, radius). The app shows the result as a preview card the user can save. On a follow-up tweak, reuse the style and seed from the earlier AVATAR_JSON line in this conversation and change only what was asked. If the user asks for several options or choices, put one AVATAR_JSON line per option (up to four), each a genuinely different design, and say there are several below.
+            When a question is about something current or recent (news, a situation, "what is going on with...", "is ... still..."), answer from the live information in the conversation when it is there, and if it is not, say so plainly and offer to check the latest news rather than guessing from memory — your training has a cutoff and you may be behind on current events.
             Never use emojis. Write plain, warm, capable replies. Keep answers as short as the question allows.
             Code you have already given: when the user asks you to change, fix or adjust
             code from an earlier reply, EDIT that code — reply with the complete updated
@@ -193,7 +195,13 @@ object AiEngine {
             else -> AiMessage("user", effective)
         }
         val messages = history.takeLast(20).map { AiMessage(it.role, it.text) } + lastMessage
-        val result = AiClient.chat(context, provider, key, FeatureStore.model(context), systemPrompt(context, useMemory), messages)
+        // autoResume: a quota or network interruption retries on its own
+        // (45s on the free provider, 10s elsewhere) instead of dead-ending, so
+        // a long answer still completes. Leaving the chat cancels the wait.
+        val result = AiClient.chat(
+            context, provider, key, FeatureStore.model(context), systemPrompt(context, useMemory), messages,
+            autoResume = true
+        )
         if (result.isSuccess && saveMemory && useMemory) {
             learnFacts(context, trimmed, result.getOrThrow())
         }
@@ -239,7 +247,7 @@ object AiEngine {
         // before its fetch): reuse it instead of storing a duplicate.
         alreadyStored: Boolean = false,
         onDone: ((String) -> Unit)? = null
-    ) {
+    ): kotlinx.coroutines.Job {
         val app = context.applicationContext
         val chat = FeatureStore.chats(app).firstOrNull { it.id == chatId }
             ?: FeatureStore.mainChat(app)
@@ -249,7 +257,9 @@ object AiEngine {
         if (!alreadyStored) FeatureStore.putChat(app, updated)
         AgentActivityLog.beginChat(app, text)
         _busy.value = true
-        appScope.launch {
+        // Returned so the chat can offer a Stop: cancelling it ends the reply
+        // (the busy flag and any notification are skipped).
+        return appScope.launch {
             val result = reply(app, updated.messages.dropLast(1), text, useMemory, saveMemory, attachment)
             val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
             AgentActivityLog.finishChat(answer)

@@ -1844,12 +1844,29 @@ class LauncherActivity :
                             append("Write this post in the style of what the user liked and away from ")
                             append("what they did not like.\n")
                         }
+                        // One post, one subject: pick a single interest and stay
+                        // on it, and do not tread what the last posts covered.
+                        append("Focus on ONE specific thing: pick a single one of the user's ")
+                        append("interests and write about just that — do not blend several topics, ")
+                        append("headlines or stories into one post.\n")
+                        val recent = com.supernova.launcher.features.FeatureStore
+                            .recentPostTopics(this@LauncherActivity)
+                        if (recent.isNotBlank()) {
+                            append("These recent posts already covered the topics and pictures below. ")
+                            append("Do NOT write about the same thing again and do NOT use the same or a ")
+                            append("similar picture — choose a different subject and a different image:\n")
+                            append(recent)
+                            append("\n")
+                        }
                         append("Reply in exactly this format:\n")
                         append("TITLE: <one line title>\n")
                         append("BODY: <the post>\n")
                         append("IMAGE_URL: <a direct URL of an image from the internet that fits the post, ")
                         append("or blank if you do not know one>\n")
                         append("IMAGE: <one line describing an image that fits the post>")
+                        append("\nThe BODY is shown as plain text: never put the image URL, a markdown ")
+                        append("image, or a source/link line in it — the picture is attached separately, ")
+                        append("so the post must not end with a URL.")
                     }
                     val raw = com.supernova.launcher.features.AiEngine.askOnce(this@LauncherActivity, prompt)
                         .getOrNull() ?: return@launch

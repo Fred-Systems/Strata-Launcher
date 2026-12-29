@@ -73,7 +73,9 @@ class WorkspaceDrops(
     )
 
     // Commits a drop; false means nothing was written (the picture flies
-    // back instead of settling).
+    // back instead of settling). The parameter list and branches are the
+    // one place every drop route lands, so it is deliberately broad.
+    @Suppress("LongParameterList", "LongMethod", "CyclomaticComplexMethod", "ReturnCount")
     override fun onDropToWorkspace(
         payload: DragPayload,
         page: Int,
@@ -82,7 +84,9 @@ class WorkspaceDrops(
         workspaceX: Float,
         workspaceY: Float,
         rawCellX: Float,
-        rawCellY: Float
+        rawCellY: Float,
+        screenX: Float,
+        screenY: Float
     ): Boolean {
         // The page the drop is on, read before the preview is cleared.
         val canvas = reorderCanvas
@@ -92,7 +96,7 @@ class WorkspaceDrops(
         // Over an apps-area widget: an app goes into that grid instead of
         // beside it (a widget stays a widget - it falls through).
         appsAreaHostAt(canvas, rawCellX, rawCellY)?.let { (host, item) ->
-            if (handleAppsAreaDrop(host, item, payload, rawCellX, rawCellY)) return true
+            if (handleAppsAreaDrop(host, item, payload, rawCellX, rawCellY, screenX, screenY)) return true
         }
         val model = viewModel.state.value.model
         val prefs = viewModel.state.value.prefs
@@ -280,6 +284,9 @@ class WorkspaceDrops(
     private fun View.hasPointOnCanvas(x: Float, y: Float): Boolean =
         x >= left && x < right && y >= top && y < bottom
 
+    override fun isOverAppsArea(canvas: ViewGroup?, rawCellX: Float, rawCellY: Float): Boolean =
+        appsAreaHostAt(canvas, rawCellX, rawCellY) != null
+
     private fun isAppsAreaItem(item: LauncherItem): Boolean =
         item.itemType == ItemType.WIDGET && item.appWidgetId != null &&
             item.widgetProvider?.startsWith(context.packageName) == true &&
@@ -325,21 +332,33 @@ class WorkspaceDrops(
     }
 
     // A drop on an apps-area widget: true when it was taken.
+    @Suppress("LongParameterList", "NestedBlockDepth")
     private fun handleAppsAreaDrop(
         host: View,
         item: LauncherItem,
         payload: DragPayload,
         rawCellX: Float,
-        rawCellY: Float
+        rawCellY: Float,
+        screenX: Float,
+        screenY: Float
     ): Boolean {
         val widgetId = item.appWidgetId ?: return false
         return when (payload) {
             is DragPayload.AppsAreaApp -> {
                 if (payload.widgetId == widgetId) {
-                    val to = appsAreaIndexAt(host, widgetId, rawCellX, rawCellY)
-                    if (to >= 0 && to != payload.fromIndex) {
-                        com.supernova.launcher.features.AppsAreaWidgetProvider
-                            .moveDisplayedApp(context, widgetId, payload.fromIndex, to)
+                    // Hit-test the widget's real cells at the finger's screen
+                    // point (the same test the widget's own drag uses), so an
+                    // in-widget move lands on the cell under it.
+                    val moved = (host as? com.supernova.launcher.widget.SupernovaWidgetHostView)
+                        ?.appsAreaDropAtScreen(payload.fromIndex, screenX, screenY) == true
+                    if (!moved) {
+                        // Fall back to the grid geometry (e.g. a host view that
+                        // is not the live widget).
+                        val to = appsAreaIndexAt(host, widgetId, rawCellX, rawCellY)
+                        if (to >= 0 && to != payload.fromIndex) {
+                            com.supernova.launcher.features.AppsAreaWidgetProvider
+                                .moveDisplayedApp(context, widgetId, payload.fromIndex, to)
+                        }
                     }
                 } else {
                     // Another area's app: out of that one, into this one.

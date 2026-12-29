@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -126,6 +127,17 @@ class LauncherRepository(private val context: Context) {
             runCatching {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     com.supernova.launcher.features.SafeRecents.onEnter(context)
+                }
+            }
+        }
+        // Clearing the shade runs in the background (it waits on binder calls
+        // to the notification listener), so Safe Mode itself comes up fast.
+        if (swapped &&
+            com.supernova.launcher.features.FeatureStore.safeClearNotifications(context)
+        ) {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching {
+                    com.supernova.launcher.notification.SupernovaNotificationListener.clearAll()
                 }
             }
         }

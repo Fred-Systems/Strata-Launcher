@@ -882,14 +882,21 @@ class WidgetController(
         val override = widgetId?.let {
             com.supernova.launcher.features.FeatureStore.widgetCornerOverride(activity, it)
         } ?: -1
-        val radiusDp = radiusOverrideDp ?: if (override >= 0) override
+        val provider = (hostView as? AppWidgetHostView)?.appWidgetInfo?.provider?.flattenToString()
+        // Strata's own widgets always take the shared corner shape. Third-party
+        // widgets follow it too by default (so every widget on the page matches);
+        // the user can turn that off and leave them to their own shape.
+        val isStrataWidget = provider?.substringBefore('/') == activity.packageName
+        val followsStrataCorners = isStrataWidget ||
+            com.supernova.launcher.features.FeatureStore.widgetCornersAll(activity)
+        val radiusDp = radiusOverrideDp ?: if (!followsStrataCorners) 0
+            else if (override >= 0) override
             else viewModel.state.value.prefs.widgetCornerRadius
         if (hostView is com.supernova.launcher.widget.SupernovaWidgetHostView) {
             hostView.cornerRadiusPx = if (radiusDp > 0) activity.dp(radiusDp).toFloat() else 0f
             // The plate the host draws behind the widget's own content, in
             // the same radius: smooth rounded corners, anti-aliased, and no
             // drawable plates inside the widget to clip against.
-            val provider = (hostView.appWidgetInfo?.provider)?.flattenToString()
             val plate = com.supernova.launcher.features.WidgetPlates.forWidget(
                 activity, provider, widgetId ?: -1
             )

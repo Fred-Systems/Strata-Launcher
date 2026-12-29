@@ -296,6 +296,20 @@ class SafeModeActivity : AppCompatActivity() {
                 "recent come back (opened fresh — a closed app's place inside it is not kept).", 13f,
             NovaUi.primaryText(this@SafeModeActivity)))
         root.addView(restoreRecents)
+        val clearNotifs = CheckBox(this).apply {
+            text = "Clear notifications when entering Safe Mode"
+            isChecked = FeatureStore.safeClearNotifications(this@SafeModeActivity)
+            setTextColor(NovaUi.primaryText(this@SafeModeActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setSafeClearNotifications(this@SafeModeActivity, checked)
+            }
+        }
+        root.addView(clearNotifs)
+        root.addView(NovaUi.body(this,
+            "Sweeps the notification shade clean in the background as Safe Mode opens, so it " +
+                "starts free of leftover alerts. Runs after Safe Mode is up, so entering is not " +
+                "slowed down. Needs notification access (Strata's, for its badges and this widget).",
+            13f, NovaUi.primaryText(this@SafeModeActivity)))
     }
 
     // Where Safe Mode's search bar shows: home screen, drawer, or both.

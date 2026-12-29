@@ -391,6 +391,22 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private fun cellIndexAt(rawX: Float, rawY: Float, cells: List<View>): Int =
         cells.indexOfFirst { it.hasPointOnScreen(rawX, rawY) }
 
+    // Rearranges an apps-area app the launcher's drag dropped at this screen
+    // point onto one of THIS widget's own cells. It hit-tests the real cell
+    // views (the same screen-coordinate test the widget's own drag uses), so
+    // an in-widget move lands on the cell under the finger instead of being
+    // recomputed from grid geometry that can disagree with what is drawn.
+    // True when something moved.
+    @Suppress("ReturnCount")
+    fun appsAreaDropAtScreen(fromIndex: Int, rawX: Float, rawY: Float): Boolean {
+        if (!isAppsAreaWidget()) return false
+        val to = cellIndexAt(rawX, rawY, appsAreaCells())
+        if (to < 0 || to == fromIndex) return false
+        com.supernova.launcher.features.AppsAreaWidgetProvider
+            .moveDisplayedApp(context, appWidgetId, fromIndex, to)
+        return true
+    }
+
     // The launcher's side of an apps-area app: a hold on one opens its menu
     // and arms a drag (out to the home screen, or back into the grid), and
     // the widget itself no longer moves the app around by touch. Null in

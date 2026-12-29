@@ -843,6 +843,8 @@
     <string name="desktop_grid">Desktop grid</string>
     <string name="grid_value">%1$d × %2$d</string>
     <string name="widget_corner_radius">Widget corner radius</string>
+    <string name="widget_corners_all">Same corners on every widget</string>
+    <string name="widget_corners_all_summary">Give third-party widgets the same corner shape as Strata\'s widgets. Turn off to leave them to their own shape.</string>
     <string name="show_scrims">Show shadow</string>
     <string name="show_scrims_summary">A soft shade behind the status bar and the dock</string>
     <string name="wallpaper_zoom">Wallpaper zoom effect</string>

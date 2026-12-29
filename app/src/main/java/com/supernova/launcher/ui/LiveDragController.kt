@@ -79,6 +79,11 @@ class LiveDragController(
             rawCellY: Float
         ): Pair<WorkspaceGeometry.CellRect, Set<String>>?
 
+        // Whether a hover point sits on an apps-area widget: there the drag
+        // rearranges the widget's own apps, so the home screen's drop cells
+        // are not offered over it.
+        fun isOverAppsArea(canvas: ViewGroup?, rawCellX: Float, rawCellY: Float): Boolean
+
         fun onDragOverWorkspace(
             payload: DragPayload,
             page: Int,
@@ -94,6 +99,9 @@ class LiveDragController(
         fun cancelReorderPreview(animate: Boolean)
 
         // False when the drop can't be taken: the picture then flies back.
+        // screenX/screenY are the release point in screen coordinates, for
+        // drops that hit-test real views (an apps area's own cells).
+        @Suppress("LongParameterList")
         fun onDropToWorkspace(
             payload: DragPayload,
             page: Int,
@@ -102,7 +110,9 @@ class LiveDragController(
             workspaceX: Float,
             workspaceY: Float,
             rawCellX: Float,
-            rawCellY: Float
+            rawCellY: Float,
+            screenX: Float,
+            screenY: Float
         ): Boolean
     }
 
@@ -1211,9 +1221,21 @@ class LiveDragController(
         target.canvas.getLocationOnScreen(hoveredPageLocation)
         val prefs = viewModel.state.value.prefs
         val p = workspacePlacement(target.canvas, prefs, point.x, point.y)
-        dragGrid.show(
-            target.canvas, drops.hoverTargetRect(payload, p[0].toInt(), p[1].toInt(), p[4], p[5])?.first, rawX, rawY
-        )
+        // An app dragged over an apps area rearranges that widget's own apps:
+        // the home screen's drop grid is hidden there entirely (the widget's
+        // swell is the target cue instead), so it never looks like a home
+        // screen move.
+        val overAppsArea = payload is DragPayload.AppsAreaApp &&
+            drops.isOverAppsArea(target.canvas, p[4], p[5])
+        if (overAppsArea) {
+            dragGrid.hide(animate = false)
+        } else {
+            dragGrid.show(
+                target.canvas,
+                drops.hoverTargetRect(payload, p[0].toInt(), p[1].toInt(), p[4], p[5])?.first,
+                rawX, rawY
+            )
+        }
         drops.onDragOverWorkspace(
             payload, target.page, target.canvas,
             max(1, target.canvas.width / max(1, prefs.gridCols)),
@@ -1358,7 +1380,8 @@ class LiveDragController(
                 if (point != null) {
                     val p = workspacePlacement(target.canvas, prefs, point.x, point.y)
                     val accepted = drops.onDropToWorkspace(
-                        payload, target.page, p[0].toInt(), p[1].toInt(), p[2], p[3], p[4], p[5]
+                        payload, target.page, p[0].toInt(), p[1].toInt(), p[2], p[3], p[4], p[5],
+                        rawX, rawY
                     )
                     if (accepted) {
                         dropHaptic(landed = true)

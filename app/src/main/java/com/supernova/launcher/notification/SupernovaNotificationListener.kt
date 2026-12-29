@@ -300,6 +300,22 @@ class SupernovaNotificationListener : NotificationListenerService() {
             return com.supernova.launcher.runLogged("clear notification") { service.cancelNotification(key) }.isSuccess
         }
 
+        // Clears every clearable notification in the shade (Safe Mode's
+        // "clear notifications on entry"). Ongoing and non-clearable ones the
+        // system will not let a listener dismiss, so they stay; the rest go.
+        // True when the listener was connected and the sweep ran.
+        fun clearAll(): Boolean {
+            val service = live?.get() ?: return false
+            return com.supernova.launcher.runLogged("clear all notifications") {
+                val active = service.activeNotifications ?: return@runLogged
+                active.forEach { sbn ->
+                    if (sbn.isClearable && !sbn.isOngoing) {
+                        runCatching { service.cancelNotification(sbn.key) }
+                    }
+                }
+            }.isSuccess
+        }
+
         // Access granted but no connection: some systems drop the binding
         // after an update or a kill and never bring it back on their own.
         // Asked once a process, on a launcher start.

@@ -668,6 +668,14 @@ object SettingsCatalogue {
                     get = { it.widgetCornerRadius },
                     set = { viewModel.set(Pref.widgetCornerRadius, it) },
                     display = { context.getString(R.string.padding_dp_value, it) }
+                ),
+                SettingItem.Toggle(
+                    R.string.widget_corners_all,
+                    subtitle = R.string.widget_corners_all_summary,
+                    get = { com.supernova.launcher.features.FeatureStore.widgetCornersAll(context) },
+                    set = { on ->
+                        com.supernova.launcher.features.FeatureStore.setWidgetCornersAll(context, on)
+                    }
                 )
             )
         ),

@@ -65,6 +65,10 @@ class AiActivity : AppCompatActivity() {
     private lateinit var thinkingView: TextView
     private lateinit var statusLabel: TextView
     private var voiceButton: android.widget.ImageView? = null
+    // The stop-reply button (shown in place of Send while a reply generates)
+    // and the job it cancels.
+    private var chatStopButton: android.widget.ImageView? = null
+    private var chatJob: Job? = null
     private var dotsAnimator: android.animation.ObjectAnimator? = null
     private var agentJob: Job? = null
     private var agentRunning: Boolean = false
@@ -699,6 +703,13 @@ class AiActivity : AppCompatActivity() {
                 }
             }
         })
+        // Stop, shown in place of Send while a reply is being generated: it
+        // cancels the response wherever it is (chat or a live lookup).
+        chatStopButton = NovaUi.iconButton(this, R.drawable.ic_nova_stop, "Stop", primary = true
+        ) {
+            safeAction("Stop") { stopResponse() }
+        }.apply { visibility = View.GONE }
+        inputRow.addView(chatStopButton)
         applyVoiceButtonVisibility()
         // Pinned stop for a running agent task, visible only while it runs.
         stopTaskButton = NovaUi.button(this, "■  Stop task") { stopAgentTask() }.apply {
@@ -1532,7 +1543,13 @@ class AiActivity : AppCompatActivity() {
                     codeLines.joinToString("\n")
                 }
                 val codeView = TextView(this).apply {
-                    this.text = code
+                    // Colour-coded by default (AI settings turns it off): a
+                    // light general-purpose highlighter over the raw text.
+                    this.text = if (FeatureStore.codeHighlighting(this@AiActivity)) {
+                        highlightCode(code)
+                    } else {
+                        code
+                    }
                     textSize = 12.5f
                     typeface = android.graphics.Typeface.MONOSPACE
                     setTextColor(android.graphics.Color.WHITE)
@@ -1587,6 +1604,29 @@ class AiActivity : AppCompatActivity() {
         val lower = code.trim().lowercase()
         if (!lower.startsWith("<") || !lower.contains(">")) return false
         return HTML_MARKERS.any { it in lower }
+    }
+
+    // A light, general-purpose code colouring: comments, strings, numbers and
+    // a broad keyword list across the common languages, in one non-overlapping
+    // pass (so a keyword inside a string or comment keeps the string/comment
+    // colour). Purely cosmetic — the text itself is untouched.
+    private fun highlightCode(code: String): CharSequence {
+        val span = android.text.SpannableStringBuilder(code)
+        CODE_TOKEN.findAll(code).forEach { m ->
+            val color = when {
+                m.groups["comment"] != null -> CODE_C_COMMENT
+                m.groups["string"] != null -> CODE_C_STRING
+                m.groups["keyword"] != null -> CODE_C_KEYWORD
+                m.groups["number"] != null -> CODE_C_NUMBER
+                else -> return@forEach
+            }
+            span.setSpan(
+                android.text.style.ForegroundColorSpan(color),
+                m.range.first, m.range.last + 1,
+                android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        return span
     }
 
     // The Preview: the HTML as written, full screen (JavaScript on), with
@@ -2044,11 +2084,13 @@ class AiActivity : AppCompatActivity() {
             if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
             appendUser(text)
             refreshMessages()
-            lifecycleScope.launch(Dispatchers.IO) {
+            setResponding(true)
+            chatJob = lifecycleScope.launch(Dispatchers.IO) {
                 AgentActivityLog.beginChat(applicationContext, text)
                 val live = LiveLookup.lookup(applicationContext, text)
                 withContext(Dispatchers.Main) {
                     setThinking(false)
+                    setResponding(false)
                     if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
                     if (live != null) {
                         AgentActivityLog.finishChat(live.answer)
@@ -2071,6 +2113,21 @@ class AiActivity : AppCompatActivity() {
         sendChatNormal(text)
     }
 
+    // While a reply is being generated the Send button becomes a Stop: it
+    // cancels the response (chat, temporary chat, or a live lookup) wherever
+    // it is, including an auto-resume wait.
+    private fun setResponding(on: Boolean) {
+        chatStopButton?.visibility = if (on) View.VISIBLE else View.GONE
+    }
+
+    private fun stopResponse() {
+        chatJob?.cancel()
+        chatJob = null
+        setResponding(false)
+        setThinking(false)
+        if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+    }
+
     // userStored: the live-question path already put the user's bubble in
     // the chat before fetching, so storing again would duplicate it.
     private fun sendChatNormal(text: String, userStored: Boolean = false) {
@@ -2079,15 +2136,24 @@ class AiActivity : AppCompatActivity() {
             val updated = if (userStored) temp
                 else temp.copy(messages = temp.messages + FeatureStore.ChatMsg("user", text))
             tempChat = updated
+            // The attachment row is views: take it and refresh it HERE, on the
+            // main thread. Doing it inside the IO coroutine below touched the
+            // view hierarchy off its thread and crashed the launcher on every
+            // temporary-chat send.
+            val att = pendingAttachment.also { pendingAttachment = null }
+            refreshAttachRow()
             refreshMessages()
-            lifecycleScope.launch(Dispatchers.IO) {
+            setThinking(true)
+            setResponding(true)
+            chatJob = lifecycleScope.launch(Dispatchers.IO) {
                 AgentActivityLog.beginChat(applicationContext, text)
-                val att = pendingAttachment.also { pendingAttachment = null; refreshAttachRow() }
                 val result = AiEngine.reply(this@AiActivity, updated.messages.dropLast(1), text,
                     useMemory = tempPersonalized, saveMemory = false, attachment = att)
                 val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
                 AgentActivityLog.finishChat(answer)
                 withContext(Dispatchers.Main) {
+                    setResponding(false)
+                    setThinking(false)
                     val cur = tempChat ?: return@withContext
                     tempChat = cur.copy(messages = cur.messages + FeatureStore.ChatMsg("assistant", answer))
                     refreshMessages()
@@ -2102,9 +2168,13 @@ class AiActivity : AppCompatActivity() {
             return
         }
         val att = pendingAttachment.also { pendingAttachment = null; refreshAttachRow() }
-        AiEngine.sendChatMessage(this, chatId, text, useMemory = true, saveMemory = true,
+        setThinking(true)
+        setResponding(true)
+        chatJob = AiEngine.sendChatMessage(this, chatId, text, useMemory = true, saveMemory = true,
             attachment = att, alreadyStored = userStored) { answer ->
             runOnUiThread {
+                setResponding(false)
+                setThinking(false)
                 if (resumed) refreshMessages()
                 avatarResponded(answer)
                 maybeAutoSpeak(answer)
@@ -2501,6 +2571,21 @@ class AiActivity : AppCompatActivity() {
                         if (failed) "$closing\n\nSay \"try again\" and I will run that task once more."
                         else closing
                     )
+                }
+                // Blocked on the accessibility service: offer to open those
+                // settings right here, so the user can turn Strata on and go
+                // straight back to the task.
+                if (result.isFailure && "accessibility" in closing.lowercase()) {
+                    NovaUi.confirm(
+                        this@AiActivity, "Accessibility needed",
+                        "The agent drives the screen through Strata's accessibility service, " +
+                            "which is off. Turn it on and the task will run.",
+                        "Open Accessibility settings"
+                    ) {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                    }
                 }
                 // The agent may have changed my avatar (or name) on the way.
                 refreshHeader()
@@ -3293,6 +3378,19 @@ class AiActivity : AppCompatActivity() {
             "On (the default): while you type, the message box sits right above the keyboard. " +
                 "Off: the whole screen pans up instead.", 13f))
         addPostKeepSetting(column)
+        val codeColor = CheckBox(this).apply {
+            text = "Colour-code code in replies"
+            isChecked = FeatureStore.codeHighlighting(this@AiActivity)
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setCodeHighlighting(this@AiActivity, checked)
+                refreshMessages()
+            }
+        }
+        column.addView(codeColor)
+        column.addView(NovaUi.body(this,
+            "On (the default): code blocks are shown with colours for keywords, strings, " +
+                "numbers and comments. Off: plain monospace.", 13f))
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -3880,7 +3978,18 @@ class AiActivity : AppCompatActivity() {
                         append("Write this post in the style of what the user liked and away from ")
                         append("what they did not like.\n")
                     }
+                    append("Focus on ONE specific thing: pick a single one of the user's interests ")
+                    append("and write about just that — do not blend several topics or headlines in.\n")
+                    val recent = FeatureStore.recentPostTopics(this@AiActivity)
+                    if (recent.isNotBlank()) {
+                        append("These recent posts already covered the topics and pictures below. Do ")
+                        append("NOT write about the same thing or use the same or a similar picture:\n")
+                        append(recent)
+                        append("\n")
+                    }
                     append("Reply in exactly this format:\nTITLE: <one line title>\nBODY: <the post>\nIMAGE_URL: <a direct URL of an image from the internet that fits the post, or blank if you do not know one>\nIMAGE: <one line describing an image that fits the post>")
+                    append("\nThe BODY is plain text: never put the image URL, a markdown image, or a ")
+                    append("source/link line in it — the picture is attached separately.")
                 }
                 val raw = AiEngine.askOnce(this@AiActivity, prompt).getOrElse {
                     withContext(Dispatchers.Main) { toast("Could not write a post: ${it.message ?: ""}") }
@@ -3985,6 +4094,27 @@ class AiActivity : AppCompatActivity() {
         private const val LISTEN_BUTTON_DP = 30
         // The More menu's Avatar entry (its list grew with Artifacts).
         private const val AVATAR_MENU_INDEX = 11
+        // Code colouring: one pass over comments/strings/keywords/numbers.
+        private const val CODE_C_COMMENT = 0xFF7CA54B.toInt()
+        private const val CODE_C_STRING = 0xFFCE9178.toInt()
+        private const val CODE_C_KEYWORD = 0xFF569CD6.toInt()
+        private const val CODE_C_NUMBER = 0xFFB5CEA8.toInt()
+        private val CODE_TOKEN = Regex(
+            "(?<comment>//[^\\n]*|/\\*[\\s\\S]*?\\*/|<!--[\\s\\S]*?-->|#[^\\n]*)" +
+                "|(?<string>\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*')" +
+                "|(?<keyword>\\b(?:" +
+                "fun|val|var|if|else|when|for|while|return|class|object|interface|import|package|" +
+                "public|private|protected|static|void|int|float|double|boolean|bool|string|" +
+                "true|false|null|nil|def|self|None|True|False|lambda|elif|except|pass|break|" +
+                "continue|global|del|raise|yield|async|await|function|const|let|this|new|try|" +
+                "catch|finally|throw|extends|implements|in|of|is|as|with|switch|case|do|struct|" +
+                "enum|impl|pub|use|mod|fn|mut|loop|match|super|constructor|virtual|override|" +
+                "abstract|final|unsigned|signed|typedef|sizeof|from|to|each|operator|inline|" +
+                "reified|companion|init|data|sealed|open|annotation|expect|actual|suspend|" +
+                "vararg|on|where|typeof|instanceof|delete|undefined|NaN" +
+                ")\\b)" +
+                "|(?<number>\\b\\d+(?:\\.\\d+)?\\b)"
+        )
         private val HTML_MARKERS = listOf(
             "<!doctype", "<html", "<body", "<div", "<p>", "<p ", "<button", "<section"
         )

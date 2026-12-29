@@ -2,6 +2,7 @@ package com.supernova.launcher.features
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -117,31 +118,50 @@ object AiClient {
             }
         }
 
+    @Suppress("LongParameterList")
     suspend fun chat(
         context: Context,
         provider: AiProvider,
         apiKey: String,
         model: String,
         system: String,
-        messages: List<AiMessage>
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanModel = defaultModel(provider, model)
-            when (provider.style) {
-                AiProvider.Style.POLLINATIONS -> pollinationsChat(cleanModel, system, messages)
-                AiProvider.Style.ANTHROPIC -> anthropicChat(provider, apiKey, cleanModel, system, messages)
-                AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages)
-                else -> {
-                    val base = provider.base(context)
-                    if (base.isBlank()) throw IllegalStateException("Add your server address in provider settings")
-                    openAiChat(
-                        base.trimEnd('/'), apiKey, cleanModel, system, messages,
-                        thinking = FeatureStore.thinkingLevel(context, provider.name)
-                    )
+        messages: List<AiMessage>,
+        // Resume a quota/network interruption on its own: the free provider
+        // gets a longer cool-down, the keyed ones a short one, up to a couple
+        // of tries. The wait is cancellable, so leaving the screen stops it.
+        autoResume: Boolean = false
+    ): Result<String> {
+        suspend fun once(): Result<String> = withContext(Dispatchers.IO) {
+            runCatching {
+                val cleanModel = defaultModel(provider, model)
+                when (provider.style) {
+                    AiProvider.Style.POLLINATIONS -> pollinationsChat(cleanModel, system, messages)
+                    AiProvider.Style.ANTHROPIC -> anthropicChat(provider, apiKey, cleanModel, system, messages)
+                    AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages)
+                    else -> {
+                        val base = provider.base(context)
+                        if (base.isBlank()) throw IllegalStateException("Add your server address in provider settings")
+                        openAiChat(
+                            base.trimEnd('/'), apiKey, cleanModel, system, messages,
+                            thinking = FeatureStore.thinkingLevel(context, provider.name)
+                        )
+                    }
                 }
             }
         }
+        var result = once()
+        var resumes = 0
+        while (result.isFailure && autoResume && resumes < MAX_AUTO_RESUMES) {
+            delay(if (provider == AiProvider.POLLINATIONS) RESUME_FREE_MS else RESUME_WAIT_MS)
+            result = once()
+            resumes++
+        }
+        return result
     }
+
+    private const val MAX_AUTO_RESUMES = 2
+    private const val RESUME_FREE_MS = 45_000L
+    private const val RESUME_WAIT_MS = 10_000L
 
     private fun pollinationsChat(model: String, system: String, messages: List<AiMessage>): String {
         val all = mutableListOf<AiMessage>()
