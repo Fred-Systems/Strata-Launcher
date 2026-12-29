@@ -56,7 +56,15 @@ object WidgetPlates {
         }
         val alpha = (1f - blend / 100f).coerceIn(0f, 1f)
         val custom = FeatureStore.widgetBgColor(context, appWidgetId)
-        val fill = custom ?: if (frosted) FROSTED_FILL else DEFAULT_FILL
+        // The apps area's frost level (its settings) tints the frosted
+        // plate: 0 is clear glass, 100 an opaque white card.
+        val frostedFill = if (frosted) {
+            val alpha = FeatureStore.appsAreaFrost(context, appWidgetId) * 255 / 100
+            (alpha shl 24) or 0x00FFFFFF
+        } else {
+            DEFAULT_FILL
+        }
+        val fill = custom ?: frostedFill
         val stroke = if (custom != null) 0x40FFFFFF else if (frosted) FROSTED_STROKE else DEFAULT_STROKE
         // The weather picture modes paint their own full-bleed picture;
         // a plate behind it is invisible weight, so skip it there.

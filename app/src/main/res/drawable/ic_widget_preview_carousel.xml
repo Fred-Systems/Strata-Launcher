@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Preview for the app carousel widget: one big app, neighbours peeking. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp"
+    android:height="120dp"
+    android:viewportWidth="240"
+    android:viewportHeight="120">
+    <path android:pathData="M20,15 L220,15 L220,105 L20,105 Z" android:fillColor="#FF1A1C22" />
+    <path android:fillColor="#66FFFFFF" android:pathData="M28,42h30v44H28zM182,42h30v44h-30z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M92,32h56v64H92z" />
+    <path android:fillColor="#FF7C8CFF" android:pathData="M104,44h32v32h-32z" />
+    <path android:fillColor="#B3FFFFFF" android:pathData="M104,82h32v6h-32z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M104,98m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0M120,98m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0M136,98m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+</vector>

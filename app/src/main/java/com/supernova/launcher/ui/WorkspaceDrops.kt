@@ -305,10 +305,14 @@ class WorkspaceDrops(
     private fun appsAreaIndexAt(host: View, widgetId: Int, rawCellX: Float, rawCellY: Float): Int {
         val apps = com.supernova.launcher.features.AppsAreaWidgetProvider.displayedApps(context, widgetId)
         if (apps.isEmpty()) return -1
-        val canvas = reorderCanvas
         val prefs = viewModel.state.value.prefs
         val width = max(MIN_SIZE_PX, host.width)
         val height = max(MIN_SIZE_PX, host.height)
+        // The page canvas is the host's parent. (Not reorderCanvas: the drop
+        // path clears it before handling apps-area drops, which made this
+        // fall back to the widget's own width and land every move on the
+        // wrong — usually the same — cell.)
+        val canvas = host.parent as? View
         val px = rawCellX * (canvas?.width ?: width) / max(1, prefs.gridCols)
         val py = rawCellY * (canvas?.height ?: height) / max(1, prefs.gridRows)
         val fx = ((px - host.left) / width).coerceIn(0f, BELOW_ONE)

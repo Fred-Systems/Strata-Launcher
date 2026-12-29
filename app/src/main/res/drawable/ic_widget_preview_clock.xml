@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Preview for the clock widget: blocky digital time over date lines. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp"
+    android:height="120dp"
+    android:viewportWidth="240"
+    android:viewportHeight="120">
+    <path android:pathData="M20,15 L220,15 L220,105 L20,105 Z" android:fillColor="#FF1A1C22" />
+    <!-- "12:45" in block segments. -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M38,34h7v40h-7zM31,74h21v7H31zM62,34h28v7H62zM83,41h7v13h-7zM62,54h28v7H62zM62,61h7v13h-7zM62,74h28v7H62zM102,44h8v8h-8zM102,62h8v8h-8zM122,34h7v20h-7zM122,54h28v7h-28zM143,61h7v20h-7zM164,34h28v7h-28zM164,41h7v13h-7zM164,54h28v7h-28zM185,61h7v13h-7zM164,74h28v7h-28z" />
+    <path android:pathData="M38,92 L150,92 L150,99 L38,99 Z" android:fillColor="#B3FFFFFF" />
+    <path android:pathData="M38,102 L120,102 L120,107 L38,107 Z" android:fillColor="#66FFFFFF" />
+</vector>

@@ -25,7 +25,7 @@ object FeatureStore {
     // still slideable to square. Matches LauncherPrefs' own default.
     const val DEFAULT_WIDGET_CORNER_DP = 28
 
-    private fun prefs(context: Context): SharedPreferences =
+    internal fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences("nova_features", Context.MODE_PRIVATE)
 
     // -- The assistant's soul ------------------------------------------------
@@ -624,6 +624,16 @@ If you change this file, tell the user. It's your soul, and they should know."""
         prefs(context).getBoolean("apps_area_labels_$widgetId", true)
     fun setAppsAreaShowLabels(context: Context, widgetId: Int, show: Boolean) =
         prefs(context).edit().putBoolean("apps_area_labels_$widgetId", show).apply()
+
+    // The apps area's frosted-glass level (0..100): how milky the plate
+    // behind the icons is. The default matches the long-standing frost.
+    const val APPS_AREA_FROST_DEFAULT = 19
+    fun appsAreaFrost(context: Context, widgetId: Int): Int =
+        prefs(context).getInt("apps_area_frost_$widgetId", APPS_AREA_FROST_DEFAULT)
+            .coerceIn(0, 100)
+    fun setAppsAreaFrost(context: Context, widgetId: Int, level: Int) =
+        prefs(context).edit()
+            .putInt("apps_area_frost_$widgetId", level.coerceIn(0, 100)).apply()
 
     // -- Safe Mode locks the system Settings app behind its code -------------
     // On by default; the Safe setup screen can untick it. A correct code

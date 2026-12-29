@@ -1709,6 +1709,13 @@ class LauncherActivity :
 
     override fun onResume() {
         super.onResume()
+        // Widget plates (the host-drawn cards) follow prefs that live outside
+        // the page signature — the clock's blend, the apps area's frost. A
+        // change made in a widget's own setup screen only wrote the pref and
+        // updated the widget's content; without re-evaluating the plates
+        // here, the card kept its old look until some other rebind. This is
+        // a no-op for unchanged plates.
+        runCatching { widgets.refreshWidgetCorners() }
         // Back on the home screen, any Settings visit is over: inside
         // Safe Mode the next entry asks for the code again (the
         // accessibility service clears it too, for other routes).

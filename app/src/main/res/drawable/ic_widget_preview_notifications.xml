@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Preview for the notifications widget: stacked notification rows. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp"
+    android:height="120dp"
+    android:viewportWidth="240"
+    android:viewportHeight="120">
+    <path android:pathData="M20,15 L220,15 L220,105 L20,105 Z" android:fillColor="#FF1A1C22" />
+    <path android:fillColor="#FF7C8CFF" android:pathData="M52,44m-14,0a14,14 0,1 1,28 0a14,14 0,1 1,-28 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M76,34h120v9H76z" />
+    <path android:fillColor="#B3FFFFFF" android:pathData="M76,50h88v7H76z" />
+    <path android:fillColor="#FF5C6BC0" android:pathData="M52,84m-14,0a14,14 0,1 1,28 0a14,14 0,1 1,-28 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M76,74h104v9H76z" />
+    <path android:fillColor="#B3FFFFFF" android:pathData="M76,90h70v7H76z" />
+</vector>

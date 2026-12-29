@@ -227,6 +227,7 @@ object AiEngine {
 
     // Send a chat message from anywhere: appends to the stored chat, runs in
     // the app scope, and notifies when the user is not looking at that chat.
+    @Suppress("LongParameterList")
     fun sendChatMessage(
         context: Context,
         chatId: String,
@@ -234,14 +235,18 @@ object AiEngine {
         useMemory: Boolean,
         saveMemory: Boolean,
         attachment: AiAttachment? = null,
+        // The caller already stored the user message (a live question shown
+        // before its fetch): reuse it instead of storing a duplicate.
+        alreadyStored: Boolean = false,
         onDone: ((String) -> Unit)? = null
     ) {
         val app = context.applicationContext
         val chat = FeatureStore.chats(app).firstOrNull { it.id == chatId }
             ?: FeatureStore.mainChat(app)
         val shownText = if (attachment != null) "$text\n[Attached: ${attachment.name}]" else text
-        val updated = chat.copy(messages = chat.messages + FeatureStore.ChatMsg("user", shownText))
-        FeatureStore.putChat(app, updated)
+        val updated = if (alreadyStored) chat
+            else chat.copy(messages = chat.messages + FeatureStore.ChatMsg("user", shownText))
+        if (!alreadyStored) FeatureStore.putChat(app, updated)
         AgentActivityLog.beginChat(app, text)
         _busy.value = true
         appScope.launch {

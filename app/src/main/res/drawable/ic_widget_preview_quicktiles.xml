@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Preview for the quick tiles widget: a row of toggle pills. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp"
+    android:height="120dp"
+    android:viewportWidth="240"
+    android:viewportHeight="120">
+    <path android:pathData="M20,15 L220,15 L220,105 L20,105 Z" android:fillColor="#FF1A1C22" />
+    <path android:fillColor="#FF7C8CFF" android:pathData="M36,44h76v32H36z" />
+    <path android:fillColor="#66FFFFFF" android:pathData="M128,44h76v32h-76z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M94,52m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0M146,52m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0M94,84m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0M120,84m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0M146,84m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0M172,84m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0" />
+    <path android:fillColor="#B3FFFFFF" android:pathData="M36,84h188v8H36z" />
+</vector>

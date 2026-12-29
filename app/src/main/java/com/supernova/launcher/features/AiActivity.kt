@@ -35,6 +35,7 @@ import org.json.JSONObject
 import com.supernova.launcher.R
 import com.supernova.launcher.SupernovaAccessibilityService
 import com.supernova.launcher.SupernovaApp
+import androidx.core.view.doOnLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -69,6 +70,10 @@ class AiActivity : AppCompatActivity() {
     private var agentRunning: Boolean = false
     // The last instruction the agent ran, so "try again" can re-run it.
     private var lastAgentInstruction: String? = null
+    // Where the live agent panel sits in the chat: the message index it
+    // follows (the instruction that started the task). -1 = nowhere yet.
+    // A new agentic question re-anchors it; ordinary chat leaves it put.
+    private var agentAnchorIndex: Int = -1
     private lateinit var stopTaskButton: android.widget.TextView
     private var resumed: Boolean = false
 
@@ -561,7 +566,9 @@ class AiActivity : AppCompatActivity() {
         // The agent's live screen scrolls with the chat (past it, back to the
         // messages) instead of pinning the top of the screen.
         val messagesStack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        messagesStack.addView(livePanel)
+        // The live panel is NOT pinned at the stack's top any more: it sits
+        // inline in the messages, right after the instruction that started
+        // it (see agentAnchorIndex), and stays there while the chat grows.
         messagesStack.addView(messagesColumn)
         thinkingView = TextView(this).apply {
             text = "Thinking…"
@@ -851,6 +858,9 @@ class AiActivity : AppCompatActivity() {
                 })
             }
             messagesColumn.addView(empty)
+            // No messages to anchor to (e.g. a screenshot on a fresh chat):
+            // the panel still belongs at the end of the empty state.
+            if (::livePanel.isInitialized) messagesColumn.addView(livePanel)
         }
         msgs.forEachIndexed { index, msg ->
             val mine = msg.role == "user"
@@ -928,11 +938,18 @@ class AiActivity : AppCompatActivity() {
                 content.addView(timeRow)
                 messagesColumn.addView(row)
             }
+            // The agent's live panel, right after the instruction that
+            // started it. Rebuilt here every refresh, so it stays anchored
+            // in the transcript while later messages pile up below it.
+            if (index == agentAnchorIndex && ::livePanel.isInitialized) {
+                messagesColumn.addView(livePanel)
+            }
         }
-        messagesScroll?.post {
-            // While the agent works its panel (at the top of the stack)
-            // stays in view; otherwise the newest message does.
-            if (agentRunning) messagesScroll?.scrollTo(0, 0)
+        // Scroll after layout, not just after a post: the rebuild has just
+        // swapped every child, and scrolling against the pre-layout height
+        // stranded the newest bubble below the fold until the next refresh.
+        messagesColumn.doOnLayout {
+            if (agentRunning) scrollAgentPanelIntoView()
             else messagesScroll?.fullScroll(View.FOCUS_DOWN)
         }
     }
@@ -1572,39 +1589,13 @@ class AiActivity : AppCompatActivity() {
         return HTML_MARKERS.any { it in lower }
     }
 
-    // The Preview dialog: the HTML as written, JavaScript on, in a
-    // phone-sized sheet. Built directly (not NovaUi.dialog, whose
-    // ScrollView would fight the WebView's own scrolling).
+    // The Preview: the HTML as written, full screen (JavaScript on), with
+    // save-as-artifact and add-to-home-screen in its own top bar.
     private fun showHtmlPreview(code: String) {
-        val webView = android.webkit.WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            loadDataWithBaseURL(null, code, "text/html", "UTF-8", null)
-        }
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.bg_nova_dialog)
-            addView(NovaUi.title(this@AiActivity, "Preview").apply {
-                setPadding(
-                    NovaUi.dp(this@AiActivity, 16), NovaUi.dp(this@AiActivity, 12),
-                    0, NovaUi.dp(this@AiActivity, 8)
-                )
-            })
-            addView(webView, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            ))
-        }
-        val previewDialog = android.app.Dialog(this)
-        previewDialog.setContentView(column)
-        previewDialog.setOnDismissListener {
-            runCatching { webView.destroy() }
-        }
-        val metrics = resources.displayMetrics
-        previewDialog.window?.setLayout(
-            metrics.widthPixels - NovaUi.dp(this, 24),
-            (metrics.heightPixels * PREVIEW_HEIGHT_FRACTION).toInt()
+        startActivity(
+            Intent(this, HtmlPreviewActivity::class.java)
+                .putExtra(HtmlPreviewActivity.EXTRA_HTML, code)
         )
-        previewDialog.show()
     }
 
     private fun isImageUrl(url: String): Boolean {
@@ -2046,9 +2037,13 @@ class AiActivity : AppCompatActivity() {
         if (mode == InputMode.AGENT) { runAgent(text); return }
         // Live questions (a stock/crypto price, the news) are answered from
         // the fetched numbers themselves, chart included — no model call.
+        // The user's bubble goes in FIRST, before the lookup, so the
+        // question is on screen while the answer is fetched.
         if (LiveLookup.looksLive(text)) {
             setThinking(true)
             if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
+            appendUser(text)
+            refreshMessages()
             lifecycleScope.launch(Dispatchers.IO) {
                 AgentActivityLog.beginChat(applicationContext, text)
                 val live = LiveLookup.lookup(applicationContext, text)
@@ -2056,7 +2051,6 @@ class AiActivity : AppCompatActivity() {
                     setThinking(false)
                     if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
                     if (live != null) {
-                        appendUser(text)
                         AgentActivityLog.finishChat(live.answer)
                         val stored = live.chart?.let { chart ->
                             live.answer + "\nCHART_JSON: " + chart.toJson().toString()
@@ -2067,7 +2061,8 @@ class AiActivity : AppCompatActivity() {
                         maybeAutoSpeak(live.answer)
                     } else {
                         AgentActivityLog.finishChat("I could not answer that. Live lookup failed.")
-                        sendChatNormal(text)
+                        // Already stored above: send without storing twice.
+                        sendChatNormal(text, userStored = true)
                     }
                 }
             }
@@ -2076,10 +2071,13 @@ class AiActivity : AppCompatActivity() {
         sendChatNormal(text)
     }
 
-    private fun sendChatNormal(text: String) {
+    // userStored: the live-question path already put the user's bubble in
+    // the chat before fetching, so storing again would duplicate it.
+    private fun sendChatNormal(text: String, userStored: Boolean = false) {
         val temp = tempChat
         if (temp != null) {
-            val updated = temp.copy(messages = temp.messages + FeatureStore.ChatMsg("user", text))
+            val updated = if (userStored) temp
+                else temp.copy(messages = temp.messages + FeatureStore.ChatMsg("user", text))
             tempChat = updated
             refreshMessages()
             lifecycleScope.launch(Dispatchers.IO) {
@@ -2104,7 +2102,8 @@ class AiActivity : AppCompatActivity() {
             return
         }
         val att = pendingAttachment.also { pendingAttachment = null; refreshAttachRow() }
-        AiEngine.sendChatMessage(this, chatId, text, useMemory = true, saveMemory = true, attachment = att) { answer ->
+        AiEngine.sendChatMessage(this, chatId, text, useMemory = true, saveMemory = true,
+            attachment = att, alreadyStored = userStored) { answer ->
             runOnUiThread {
                 if (resumed) refreshMessages()
                 avatarResponded(answer)
@@ -2436,6 +2435,31 @@ class AiActivity : AppCompatActivity() {
         liveStatus.text = "Starting agent..."
         setThinking(true)
         appendUser(display)
+        // The panel anchors right after this instruction in the transcript.
+        agentAnchorIndex = currentMessages().lastIndex
+    }
+
+    // Brings the inline agent panel into view when it has scrolled off —
+    // only then, so reading back through the chat while it works is not
+    // fought on every step.
+    private fun scrollAgentPanelIntoView() {
+        val scroll = messagesScroll ?: return
+        if (!::livePanel.isInitialized || livePanel.parent == null ||
+            livePanel.visibility != View.VISIBLE
+        ) return
+        scroll.post {
+            val panelLoc = IntArray(2)
+            livePanel.getLocationOnScreen(panelLoc)
+            val scrollLoc = IntArray(2)
+            scroll.getLocationOnScreen(scrollLoc)
+            val topOnScreen = panelLoc[1] - scrollLoc[1]
+            val bottomOnScreen = topOnScreen + livePanel.height
+            if (topOnScreen < 0 || bottomOnScreen > scroll.height) {
+                val top = livePanel.top + messagesColumn.top
+                val maxY = (messagesColumn.height - scroll.height).coerceAtLeast(0)
+                scroll.scrollTo(0, top.coerceIn(0, maxY))
+            }
+        }
     }
 
     @Suppress("CyclomaticComplexMethod")
@@ -2443,7 +2467,7 @@ class AiActivity : AppCompatActivity() {
         lastAgentInstruction = instruction
         armAgentUi(instruction, display)
         refreshMessages()
-        messagesScroll?.scrollTo(0, 0)
+        scrollAgentPanelIntoView()
         agentJob?.cancel()
         agentJob = lifecycleScope.launch(Dispatchers.IO) {
             var lastSay = ""
@@ -3305,9 +3329,9 @@ class AiActivity : AppCompatActivity() {
         NovaUi.menu(
             this, "Strata",
             listOf(
-                "Memory", "Soul", "Scheduled tasks", "Feed posts", "AI images", "Media",
-                "Screenshot", "Record the screen", "AI settings", "Rename me", "Avatar",
-                "Delete this chat"
+                "Memory", "Soul", "Scheduled tasks", "Feed posts", "Artifacts", "AI images",
+                "Media", "Screenshot", "Record the screen", "AI settings", "Rename me",
+                "Avatar", "Delete this chat"
             )
         ) { which ->
             when (which) {
@@ -3315,16 +3339,65 @@ class AiActivity : AppCompatActivity() {
                 1 -> safeAction("Soul") { showSoul() }
                 2 -> safeAction("Tasks") { showTasks() }
                 3 -> safeAction("Feed posts") { showPosts() }
-                4 -> safeAction("AI images") { startActivity(Intent(this, AiImageActivity::class.java)) }
-                5 -> safeAction("Media") { startActivity(Intent(this, MediaActivity::class.java)) }
-                6 -> safeAction("Screenshot") { takeScreenshotNow() }
-                7 -> safeAction("Record") { toggleRecording() }
-                8 -> safeAction("AI settings") { showAiSettings() }
-                9 -> safeAction("Rename") { showNameSetup(editing = true) }
-                10 -> safeAction("Avatar") { showAvatarPicker() }
+                4 -> safeAction("Artifacts") { showArtifacts() }
+                5 -> safeAction("AI images") { startActivity(Intent(this, AiImageActivity::class.java)) }
+                6 -> safeAction("Media") { startActivity(Intent(this, MediaActivity::class.java)) }
+                7 -> safeAction("Screenshot") { takeScreenshotNow() }
+                8 -> safeAction("Record") { toggleRecording() }
+                9 -> safeAction("AI settings") { showAiSettings() }
+                10 -> safeAction("Rename") { showNameSetup(editing = true) }
+                AVATAR_MENU_INDEX -> safeAction("Avatar") { showAvatarPicker() }
                 else -> safeAction("Delete chat") { deleteCurrentChat() }
             }
         }
+    }
+
+    // The saved web pages: open one full screen, pin it to the home
+    // screen, or delete it for good.
+    private fun showArtifacts() {
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(NovaUi.body(this,
+            "Web pages you saved from AI code previews. Open one, put it on your home screen, or delete it."))
+        fun rebuildList() {
+            column.removeAllViews()
+            column.addView(NovaUi.body(this,
+                "Web pages you saved from AI code previews. Open one, put it on your home screen, or delete it."))
+            val all = Artifacts.list(this)
+            if (all.isEmpty()) {
+                column.addView(NovaUi.body(this,
+                    "Nothing saved yet. Tap Preview on a web page in chat, then Save as artifact."))
+                return
+            }
+            all.forEach { artifact ->
+                val row = NovaUi.row(this)
+                val whenText = java.text.SimpleDateFormat("d MMM, HH:mm", java.util.Locale.getDefault())
+                    .format(java.util.Date(artifact.ts))
+                row.addView(NovaUi.body(this, "${artifact.title}\n$whenText", 14f,
+                    NovaUi.primaryText(this)), LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ))
+                row.addView(NovaUi.smallButton(this, "Open") {
+                    startActivity(
+                        Intent(this, HtmlPreviewActivity::class.java)
+                            .putExtra(HtmlPreviewActivity.EXTRA_ARTIFACT_ID, artifact.id)
+                    )
+                })
+                row.addView(NovaUi.smallButton(this, "Home") {
+                    if (Artifacts.pinToHome(this, artifact)) {
+                        toast("Confirm the shortcut to add it to your home screen.")
+                    } else {
+                        toast("Pinning shortcuts is not supported by this launcher.")
+                    }
+                })
+                row.addView(NovaUi.smallButton(this, "Delete") {
+                    Artifacts.delete(this, artifact.id)
+                    rebuildList()
+                })
+                column.addView(row)
+            }
+        }
+        rebuildList()
+        dialog("Artifacts", column)
     }
 
     private fun showChats() {
@@ -3863,6 +3936,9 @@ class AiActivity : AppCompatActivity() {
             }
             return
         }
+        // The screenshot shows in the panel, anchored at the chat's end.
+        agentAnchorIndex = currentMessages().lastIndex
+        refreshMessages()
         livePanel.visibility = View.VISIBLE
         liveStatus.text = "Taking a screenshot..."
         SupernovaAccessibilityService.takeScreenshot { bitmap ->
@@ -3907,7 +3983,8 @@ class AiActivity : AppCompatActivity() {
         // Most avatar preview cards one reply may offer.
         private const val MAX_AVATAR_CARDS = 4
         private const val LISTEN_BUTTON_DP = 30
-        private const val PREVIEW_HEIGHT_FRACTION = 0.78f
+        // The More menu's Avatar entry (its list grew with Artifacts).
+        private const val AVATAR_MENU_INDEX = 11
         private val HTML_MARKERS = listOf(
             "<!doctype", "<html", "<body", "<div", "<p>", "<p ", "<button", "<section"
         )

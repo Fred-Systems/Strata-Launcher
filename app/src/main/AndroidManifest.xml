@@ -313,6 +313,14 @@
             android:taskAffinity="${applicationId}.ai"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- A web page the AI wrote, full screen. Not excluded from
+             recents: Home leaves it there to come back to. -->
+        <activity
+            android:name=".features.HtmlPreviewActivity"
+            android:exported="false"
+            android:label="Preview"
+            android:launchMode="singleTop" />
+
         <activity-alias
             android:name=".features.AiLauncherAlias"
             android:targetActivity=".features.AiActivity"

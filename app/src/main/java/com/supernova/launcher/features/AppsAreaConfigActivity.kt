@@ -111,6 +111,32 @@ class AppsAreaConfigActivity : AppCompatActivity() {
         root.addView(sizeBar)
         root.addView(NovaUi.body(this,
             "Bigger or smaller icons. Every app still fits the widget at any size.", 13f))
+        // The frosted glass behind the icons: how milky it is. Applies when
+        // no custom Background colour is set on the widget.
+        val frostLabel = NovaUi.body(this,
+            "Frost level: ${FeatureStore.appsAreaFrost(this, widgetId)}%", 13f)
+        val frostBar = android.widget.SeekBar(this).apply {
+            max = PERCENT
+            progress = FeatureStore.appsAreaFrost(this@AppsAreaConfigActivity, widgetId)
+        }
+        frostBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) frostLabel.text = "Frost level: $progress%"
+            }
+
+            override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
+
+            override fun onStopTrackingTouch(bar: android.widget.SeekBar?) {
+                FeatureStore.setAppsAreaFrost(
+                    this@AppsAreaConfigActivity, widgetId, bar?.progress ?: 0
+                )
+            }
+        })
+        root.addView(frostLabel)
+        root.addView(frostBar)
+        root.addView(NovaUi.body(this,
+            "How milky the frosted glass behind the icons is (0 is clear). " +
+                "Applies when no custom Background colour is set.", 13f))
     }
 
     private companion object {

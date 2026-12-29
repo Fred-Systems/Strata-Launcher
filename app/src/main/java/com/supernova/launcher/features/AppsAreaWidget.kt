@@ -289,8 +289,24 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     ): Bitmap {
         val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        drawable.setBounds(offsetPx, offsetPx, offsetPx + drawPx, offsetPx + drawPx)
-        drawable.draw(canvas)
+        // Draw the icon's own pixels into the inset square ourselves. A
+        // catalog BitmapDrawable does not reliably honour these bounds
+        // (its default gravity centres it at intrinsic size), which is
+        // why the icon-size setting did nothing: the padding baked into
+        // the bitmap never appeared. Bitmap-less drawables (raw adaptive
+        // icons) do honour bounds and keep the bounds path below.
+        val src = com.supernova.launcher.data.IconRenderer.bitmapOf(drawable)
+        if (src != null) {
+            val dst = android.graphics.RectF(
+                offsetPx.toFloat(), offsetPx.toFloat(),
+                (offsetPx + drawPx).toFloat(), (offsetPx + drawPx).toFloat()
+            )
+            val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(src, null, dst, paint)
+        } else {
+            drawable.setBounds(offsetPx, offsetPx, offsetPx + drawPx, offsetPx + drawPx)
+            drawable.draw(canvas)
+        }
         return out
     }
 
