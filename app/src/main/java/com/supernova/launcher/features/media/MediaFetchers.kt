@@ -162,6 +162,18 @@ object MediaFetchers {
         return episodes.first()
     }
 
+    // The picked episode when its enclosure really serves audio; otherwise
+    // the next episodes in feed order that do (some feeds point at dead or
+    // HTML enclosures). Falls back to the pick itself when no probe passes.
+    fun playableEpisode(episodes: List<RssEpisode>, episodeQuery: String?): RssEpisode? {
+        val picked = pickEpisode(episodes, episodeQuery) ?: return null
+        val order = listOf(picked) + episodes.filter { it != picked }
+        for (episode in order.take(3)) {
+            if (probePlayable(episode.enclosureUrl, video = false)) return episode
+        }
+        return picked
+    }
+
     fun podcastCard(show: PodcastShow, episode: RssEpisode): MediaCard = MediaCard(
         mediaType = MediaCard.TYPE_AUDIO,
         title = episode.title,
@@ -207,18 +219,19 @@ object MediaFetchers {
                 val track = data.optJSONObject(i) ?: continue
                 val id = track.optString("id")
                 if (id.isBlank()) continue
-                // The stream endpoint answers with two redirects ending at a
-                // signed direct file URL. Resolving it here means playback
-                // and DownloadManager both start from the real file instead
-                // of depending on redirect handling (which is where music
-                // playback kept dying on the phone).
-                val streamUrl = resolveRedirects(
-                    "https://$host/v1/tracks/$id/stream?app_name=StrataLauncher"
-                )
+                // The stream endpoint is stable but answers with redirects
+                // to a signed file URL that expires in about two hours.
+                // Storing that signed URL on the card (as v0.4.44 did) made
+                // yesterday's card unplayable today; storing the endpoint
+                // and resolving it fresh at play/download time (AiActivity)
+                // keeps every card playable. The probe here just proves the
+                // track behind the endpoint really serves audio.
+                val endpoint = "https://$host/v1/tracks/$id/stream?app_name=StrataLauncher"
+                if (!probePlayable(endpoint, video = false)) continue
                 return TrackHit(
                     title = track.optString("title").ifBlank { query },
                     artist = audiusArtist(track),
-                    streamUrl = streamUrl,
+                    streamUrl = endpoint,
                     artworkUrl = audiusArtwork(track)
                 )
             }
@@ -243,10 +256,12 @@ object MediaFetchers {
         return if (cover.isNotBlank()) "https://creatornode.audius.co/ipfs/$cover/480x480.jpg" else ""
     }
 
-    // Follows a redirect chain to its final URL with one small ranged read,
-    // so a card stores the direct file URL. The starting URL is kept when
-    // the chain cannot be followed (the player may still manage).
-    private fun resolveRedirects(startUrl: String): String {
+    // Follows a redirect chain to its final URL with one small ranged read.
+    // Used at play/download time (never stored on a card): Audius endpoints
+    // sign a fresh direct URL per request, valid ~2 hours, so resolving at
+    // the moment of use is what keeps old cards playable. The starting URL
+    // is kept when the chain cannot be followed (the player may still manage).
+    fun resolveFreshUrl(startUrl: String): String {
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(startUrl).openConnection() as HttpURLConnection).apply {
@@ -271,10 +286,85 @@ object MediaFetchers {
         }
     }
 
+    // Does this URL actually serve media bytes? One ranged read, redirects
+    // followed: the status must be success, the type must not be an error
+    // page, a 200 body must not be a few hundred bytes (the classic saved
+    // "video" that was really an HTML error), and the first bytes must
+    // carry a media signature (mp4 ftyp, WebM, MP3 frame/ID3, Ogg). This is
+    // what stops cards from offering files that cannot play or download —
+    // candidates are probed in order and the first real media wins.
+    @Suppress("MagicNumber", "ReturnCount")
+    fun probePlayable(url: String, video: Boolean): Boolean {
+        if (!url.startsWith("http")) return false
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Range", "bytes=0-2047")
+            }
+            val code = connection.responseCode
+            if (code !in 200..299) return false
+            val type = connection.contentType?.lowercase().orEmpty()
+            if (type.contains("text/html") || type.contains("application/json") ||
+                type.contains("text/xml") || type.contains("application/xml")
+            ) return false
+            if (code == 200 && connection.contentLengthLong in 1..8192) return false
+            val buffer = ByteArray(2048)
+            val read = connection.inputStream.use { it.read(buffer) }
+            if (read < 4) return false
+            val head = buffer.copyOf(read)
+            when {
+                video -> isMp4Head(head) || isWebmHead(head)
+                type.startsWith("audio/") -> true
+                isMp3Head(head) || isOggHead(head) || isMp4Head(head) -> true
+                else -> false
+            }
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("media probe", e)
+            false
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun isMp4Head(head: ByteArray): Boolean =
+        head.size >= 8 &&
+            (head[4].toInt() and 0xFF) == 0x66 && // f
+            (head[5].toInt() and 0xFF) == 0x74 && // t
+            (head[6].toInt() and 0xFF) == 0x79 && // y
+            (head[7].toInt() and 0xFF) == 0x70 // p
+
+    private fun isWebmHead(head: ByteArray): Boolean =
+        head.size >= 4 &&
+            (head[0].toInt() and 0xFF) == 0x1A &&
+            (head[1].toInt() and 0xFF) == 0x45 &&
+            (head[2].toInt() and 0xFF) == 0xDF &&
+            (head[3].toInt() and 0xFF) == 0xA3
+
+    private fun isMp3Head(head: ByteArray): Boolean =
+        head.size >= 3 &&
+            ((head[0].toInt() and 0xFF) == 0x49 && // I
+                (head[1].toInt() and 0xFF) == 0x44 && // D
+                (head[2].toInt() and 0xFF) == 0x33 || // 3
+                (head[0].toInt() and 0xFF) == 0xFF &&
+                (head[1].toInt() and 0xE0) == 0xE0)
+
+    private fun isOggHead(head: ByteArray): Boolean =
+        head.size >= 4 &&
+            (head[0].toInt() and 0xFF) == 0x4F && // O
+            (head[1].toInt() and 0xFF) == 0x67 && // g
+            (head[2].toInt() and 0xFF) == 0x67 && // g
+            (head[3].toInt() and 0xFF) == 0x53 // S
+
     // Internet Archive audio: search, then the item's own mp3 files.
     fun internetArchiveAudio(query: String): TrackHit? {
         val identifier = archiveSearch(query, "audio") ?: return null
-        val file = archiveFile(identifier, audio = true) ?: return null
+        val file = firstPlayable(archiveCandidates(identifier, audio = true), video = false)
+            ?: return null
         return TrackHit(
             title = file.first,
             artist = "Internet Archive",
@@ -303,11 +393,12 @@ object MediaFetchers {
     // together, and the first mp4 is often a multi-GB original a phone
     // cannot stream or finish downloading, while a modest derivative
     // right below it plays at once.
-    private fun archiveFile(identifier: String, audio: Boolean): Pair<String, String>? {
-        val text = httpGet("https://archive.org/metadata/$identifier") ?: return null
-        val files = json(text)?.optJSONArray("files") ?: return null
-        var best: Pair<String, String>? = null
-        var bestScore = Int.MIN_VALUE
+    // The item's media files, best first (scored), capped — the caller
+    // probes them in order and takes the first that really serves media.
+    private fun archiveCandidates(identifier: String, audio: Boolean): List<Pair<String, String>> {
+        val text = httpGet("https://archive.org/metadata/$identifier") ?: return emptyList()
+        val files = json(text)?.optJSONArray("files") ?: return emptyList()
+        val scored = mutableListOf<Pair<Int, Pair<String, String>>>()
         for (i in 0 until files.length()) {
             val file = files.optJSONObject(i) ?: continue
             val name = file.optString("name")
@@ -320,12 +411,22 @@ object MediaFetchers {
             } else {
                 archiveVideoScore(lowerName, format, sizeBytes)
             } ?: continue
-            if (score > bestScore) {
-                bestScore = score
-                best = name to "https://archive.org/download/$identifier/${encodePath(name)}"
-            }
+            scored += score to (name to "https://archive.org/download/$identifier/${encodePath(name)}")
         }
-        return best
+        return scored.sortedByDescending { it.first }.take(4).map { it.second }
+    }
+
+    // The first candidate whose bytes pass the probe; the best-scoring one
+    // when every probe fails (a transient network hiccup should not turn a
+    // playable card into no card at all).
+    private fun firstPlayable(
+        candidates: List<Pair<String, String>>,
+        video: Boolean
+    ): Pair<String, String>? {
+        for (candidate in candidates) {
+            if (probePlayable(candidate.second, video = video)) return candidate
+        }
+        return candidates.firstOrNull()
     }
 
     private fun archiveAudioScore(lowerName: String, format: String, sizeBytes: Long): Int? {
@@ -498,7 +599,8 @@ object MediaFetchers {
 
     private fun internetArchiveVideo(query: String): MediaCard? {
         val identifier = archiveSearch(query, "movies") ?: return null
-        val file = archiveFile(identifier, audio = false) ?: return null
+        val file = firstPlayable(archiveCandidates(identifier, audio = false), video = true)
+            ?: return null
         return MediaCard(
             mediaType = MediaCard.TYPE_VIDEO,
             title = file.first.substringBeforeLast('.', file.first),
@@ -530,7 +632,9 @@ object MediaFetchers {
             val detail = json(
                 httpGet("https://$host/api/v1/videos/$uuid", browser = true)
             ) ?: continue
-            val playback = peertubeBestFile(detail) ?: continue
+            val playback = peertubeFiles(detail)
+                .firstOrNull { probePlayable(it, video = true) }
+                ?: peertubeFiles(detail).firstOrNull() ?: continue
             return MediaCard(
                 mediaType = MediaCard.TYPE_VIDEO,
                 title = detail.optString("name").ifBlank { video.optString("name", query) },
@@ -547,8 +651,8 @@ object MediaFetchers {
 
     // The instance's own mp4 files, best phone-sized first (720p, then 480p,
     // then whatever exists), skipping torrent-only entries.
-    private fun peertubeBestFile(detail: JSONObject): String? {
-        val files = detail.optJSONArray("files") ?: return null
+    private fun peertubeFiles(detail: JSONObject): List<String> {
+        val files = detail.optJSONArray("files") ?: return emptyList()
         val byLabel = mutableMapOf<String, String>()
         for (j in 0 until files.length()) {
             val file = files.optJSONObject(j) ?: continue
@@ -558,10 +662,9 @@ object MediaFetchers {
                 ?: file.optString("resolution")
             if (label.isNotBlank()) byLabel[label] = url
         }
-        for (wanted in listOf("720p", "480p", "360p", "1080p", "240p")) {
-            byLabel[wanted]?.let { return it }
-        }
-        return byLabel.values.firstOrNull()
+        val ordered = listOf("720p", "480p", "360p", "1080p", "240p")
+            .mapNotNull { byLabel[it] }
+        return ordered + byLabel.values.filter { it !in ordered }
     }
 
     // Commons originals are usually VP9 WebM, which many phone decoders
@@ -583,10 +686,14 @@ object MediaFetchers {
             val original = info.optString("url")
             if (original.isBlank()) continue
             if (mime == "video/mp4") {
-                return commonsVideoCard(page, original, "mp4")
+                if (probePlayable(original.substringBefore('?'), video = true)) {
+                    return commonsVideoCard(page, original, "mp4")
+                }
+                continue
             }
             if (mime != "video/webm" && mime != "video/ogv" && mime.isNotBlank()) continue
             val derivative = commonsDerivative(info) ?: original
+            if (!probePlayable(derivative.substringBefore('?'), video = true)) continue
             val ext = extensionOf(derivative).ifBlank { "webm" }
             return commonsVideoCard(page, derivative, ext)
         }

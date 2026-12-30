@@ -95,6 +95,32 @@ class MediaSystemTest {
         assertTrue(MediaSearch.looksMedia("mute the sound"))
     }
 
+    // -- Launcher ops (Strata changing itself) --------------------------------------------
+
+    @Test
+    fun `launcher ops are recognised`() {
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("add a clock widget"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("add the weather widget to my home screen"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("move WhatsApp to page 2"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("put Spotify in the dock"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("remove Chrome from my home screen"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("add Spotify to my home screen"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("make the grid 4x6"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("make widgets rounded"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("change accent color to teal"))
+        assertTrue(com.supernova.launcher.features.LauncherOps.looksLike("turn off code highlighting"))
+        assertFalse(com.supernova.launcher.features.LauncherOps.looksLike("what is the weather"))
+        assertFalse(com.supernova.launcher.features.LauncherOps.looksLike("tell me a story"))
+    }
+
+    @Test
+    fun `grid asks parse columns and rows`() {
+        assertEquals(4 to 6, com.supernova.launcher.features.LauncherOps.parseGrid("make the grid 4x6"))
+        assertEquals(5 to null, com.supernova.launcher.features.LauncherOps.parseGrid("use 5 columns"))
+        assertEquals(null to 7, com.supernova.launcher.features.LauncherOps.parseGrid("7 rows please"))
+        assertEquals(null to null, com.supernova.launcher.features.LauncherOps.parseGrid("add a widget"))
+    }
+
     @Test
     fun `ordinary chat is left alone`() {
         assertFalse(MediaSearch.looksMedia("tell me a joke"))

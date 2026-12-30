@@ -317,6 +317,7 @@
              any app. -->
         <activity
             android:name=".features.AiActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
             android:exported="false"
             android:label="Strata AI"
             android:launchMode="singleTop"
@@ -335,6 +336,7 @@
              card, read chapter by chapter. -->
         <activity
             android:name=".features.media.EbookReaderActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
             android:exported="false"
             android:label="Reader" />
 

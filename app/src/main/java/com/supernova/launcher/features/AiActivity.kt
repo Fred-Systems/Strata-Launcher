@@ -40,6 +40,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.supernova.launcher.features.media.ApkDownloadHelper
 import com.supernova.launcher.features.media.MediaCard
+import com.supernova.launcher.features.media.MediaFetchers
 import com.supernova.launcher.features.media.MediaLocal
 import com.supernova.launcher.features.media.MediaSearch
 import com.supernova.launcher.features.media.MediaWaveView
@@ -163,6 +164,22 @@ class AiActivity : AppCompatActivity() {
     private var videoPlayerViewRef: PlayerView? = null
     private var videoFullscreenButton: TextView? = null
     private var videoErrorLabel: TextView? = null
+
+    // The live streaming bubble: while a reply streams in, its text so far
+    // shows in a plain bubble at the end of the chat (code appearing as it
+    // is written), replaced by the formatted stored reply when it lands.
+    private var liveBubbleView: LinearLayout? = null
+    private var liveBubbleText: TextView? = null
+    @Volatile private var livePartialLatest: String = ""
+    private var livePartialScheduled: Boolean = false
+    private val liveBubbleHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val liveBubbleTick = object : Runnable {
+        override fun run() {
+            livePartialScheduled = false
+            liveBubbleText?.text = livePartialLatest
+            scrollChatToBottom()
+        }
+    }
     private val contactsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* the card's own retry button re-runs the search */ }
@@ -414,6 +431,7 @@ class AiActivity : AppCompatActivity() {
         AgentOverlay.hide()
         AgentStopButton.hide()
         if (recorder.isRecording) recorder.stopAndSave(this)
+        clearLiveBubble()
         // The chat's media player and its download watcher go with it.
         mediaPollTick?.let { mediaPoller.removeCallbacks(it) }
         mediaPollTick = null
@@ -2290,7 +2308,14 @@ class AiActivity : AppCompatActivity() {
             return
         }
         val mode = if (inputMode == InputMode.AUTO) {
-            if (looksLikeTask(text)) InputMode.AGENT else InputMode.CHAT
+            // Strata's own layout/widget/settings asks are deterministic ops,
+            // not screen-driving tasks: they stay in chat even when the words
+            // look task-shaped ("add a clock widget" starts with "add").
+            if (looksLikeTask(text) && !LauncherOps.looksLike(text)) {
+                InputMode.AGENT
+            } else {
+                InputMode.CHAT
+            }
         } else inputMode
         if (mode == InputMode.AGENT) { runAgent(text); return }
         // Media asks (a podcast to play, a song, radio, an audiobook, an
@@ -2301,6 +2326,13 @@ class AiActivity : AppCompatActivity() {
         // invented links. The bubble goes in first, as for a live lookup.
         if (MediaSearch.looksMedia(text)) {
             sendMediaAsk(text)
+            return
+        }
+        // Strata's own asks (add a widget, rearrange the home screen, change
+        // a setting) resolve into one confirmed card, applied through the
+        // launcher's own repository when the user taps Apply.
+        if (LauncherOps.looksLike(text)) {
+            sendLauncherOpAsk(text)
             return
         }
         // Live questions (a stock/crypto price, the news) are answered from
@@ -2357,6 +2389,7 @@ class AiActivity : AppCompatActivity() {
     private fun stopResponse() {
         chatJob?.cancel()
         chatJob = null
+        clearLiveBubble()
         setResponding(false)
         setThinking(false)
         if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
@@ -2398,6 +2431,40 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    // A launcher ask (add a widget, rearrange, change a Strata setting):
+    // resolved against the live layout into one confirmed card; nothing
+    // changes until Apply is tapped on it. Unresolved asks fall through to
+    // the normal chat, the question already shown.
+    private fun sendLauncherOpAsk(text: String) {
+        setThinking(true)
+        if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
+        appendUser(text)
+        refreshMessages()
+        setResponding(true)
+        chatJob = lifecycleScope.launch(Dispatchers.IO) {
+            AgentActivityLog.beginChat(applicationContext, text)
+            val op = runCatching { LauncherOps.resolve(applicationContext, text) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                setThinking(false)
+                setResponding(false)
+                if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+                if (op != null && op.answer.isNotBlank()) {
+                    AgentActivityLog.finishChat(op.answer)
+                    val stored = op.card?.let {
+                        "\nMEDIA_CARD_JSON: " + it.toJson().toString()
+                    }.orEmpty()
+                    appendAssistant(op.answer + stored)
+                    refreshMessages()
+                    avatarResponded(op.answer)
+                    maybeAutoSpeak(op.answer)
+                } else {
+                    AgentActivityLog.finishChat("I could not work that out. Falling back to a normal answer.")
+                    sendChatNormal(text, userStored = true)
+                }
+            }
+        }
+    }
+
     // userStored: the live-question path already put the user's bubble in
     // the chat before fetching, so storing again would duplicate it.
     private fun sendChatNormal(text: String, userStored: Boolean = false) {
@@ -2418,13 +2485,16 @@ class AiActivity : AppCompatActivity() {
             // shown and hidden here.
             if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
             setResponding(true)
+            showLiveBubble()
             chatJob = lifecycleScope.launch(Dispatchers.IO) {
                 AgentActivityLog.beginChat(applicationContext, text)
                 val result = AiEngine.reply(this@AiActivity, updated.messages.dropLast(1), text,
-                    useMemory = tempPersonalized, saveMemory = false, attachment = att)
+                    useMemory = tempPersonalized, saveMemory = false, attachment = att,
+                    onPartial = { partial -> updateLivePartial(partial) })
                 val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
                 AgentActivityLog.finishChat(answer)
                 withContext(Dispatchers.Main) {
+                    clearLiveBubble()
                     setResponding(false)
                     if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
                     val cur = tempChat ?: return@withContext
@@ -2444,19 +2514,25 @@ class AiActivity : AppCompatActivity() {
         setThinking(true)
         setResponding(true)
         chatJob = AiEngine.sendChatMessage(this, chatId, text, useMemory = true, saveMemory = true,
-            attachment = att, alreadyStored = userStored) { answer ->
-            runOnUiThread {
-                setResponding(false)
-                setThinking(false)
-                if (resumed) refreshMessages()
-                avatarResponded(answer)
-                maybeAutoSpeak(answer)
-                maybeNameChat(chatId)
-            }
-        }
+            attachment = att, alreadyStored = userStored,
+            onDone = { answer ->
+                runOnUiThread {
+                    clearLiveBubble()
+                    setResponding(false)
+                    setThinking(false)
+                    if (resumed) refreshMessages()
+                    avatarResponded(answer)
+                    maybeAutoSpeak(answer)
+                    maybeNameChat(chatId)
+                }
+            },
+            onPartial = { partial -> updateLivePartial(partial) })
         // Show the user's bubble at once, then the stored reply lands via onDone.
+        // The live bubble goes on after this rebuild (which recreates every
+        // message view), so the stream paints into a bubble that survives.
         val local = (FeatureStore.chats(this).firstOrNull { it.id == chatId }?.messages.orEmpty())
         if (local.lastOrNull()?.text != text) refreshMessages() else refreshMessages()
+        showLiveBubble()
     }
 
     // A chat answer just landed: the avatar presents it (responding) for a
@@ -2876,6 +2952,76 @@ class AiActivity : AppCompatActivity() {
         }
         val chat = FeatureStore.chats(this).firstOrNull { it.id == chatId } ?: FeatureStore.mainChat(this)
         FeatureStore.putChat(this, chat.copy(messages = chat.messages + FeatureStore.ChatMsg("user", text)))
+    }
+
+    // -- Streaming bubble -----------------------------------------------------
+    // A plain bubble at the chat's end holding the reply's text so far,
+    // updated on a throttle from whichever thread the stream arrives on.
+    // The stored, formatted reply replaces it wholesale when it lands.
+
+    @Suppress("MagicNumber")
+    private fun showLiveBubble() {
+        clearLiveBubble()
+        if (!::messagesColumn.isInitialized) return
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_nova_bubble_ai)
+            setPadding(
+                NovaUi.dp(this@AiActivity, 12), NovaUi.dp(this@AiActivity, 10),
+                NovaUi.dp(this@AiActivity, 12), NovaUi.dp(this@AiActivity, 10)
+            )
+        }
+        val text = TextView(this).apply {
+            textSize = 15f
+            setTextColor(android.graphics.Color.WHITE)
+            setLineSpacing(0f, 1.25f)
+        }
+        bubble.addView(text)
+        val widthPixels = resources.displayMetrics.widthPixels
+        messagesColumn.addView(
+            bubble,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                width = (widthPixels * 0.78f).toInt()
+                marginStart = NovaUi.dp(this@AiActivity, 44)
+                topMargin = NovaUi.dp(this@AiActivity, 4)
+            }
+        )
+        liveBubbleView = bubble
+        liveBubbleText = text
+        if (livePartialLatest.isNotEmpty()) text.text = livePartialLatest
+        scrollChatToBottom()
+    }
+
+    private fun updateLivePartial(partial: String) {
+        livePartialLatest = partial
+        if (livePartialScheduled) return
+        livePartialScheduled = true
+        liveBubbleHandler.postDelayed(liveBubbleTick, LIVE_PARTIAL_THROTTLE_MS)
+    }
+
+    private fun clearLiveBubble() {
+        liveBubbleHandler.removeCallbacks(liveBubbleTick)
+        livePartialScheduled = false
+        liveBubbleView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        liveBubbleView = null
+        liveBubbleText = null
+        livePartialLatest = ""
+    }
+
+    private fun scrollChatToBottom() {
+        if (!::messagesColumn.isInitialized) return
+        messagesColumn.post {
+            var parent = messagesColumn.parent
+            while (parent != null) {
+                if (parent is ScrollView) {
+                    parent.scrollTo(0, messagesColumn.bottom)
+                    break
+                }
+                parent = parent.parent
+            }
+        }
     }
 
     private fun appendAssistant(text: String) {
@@ -3611,13 +3757,25 @@ class AiActivity : AppCompatActivity() {
         val player = ensurePlayer()
         mediaActiveUrl = url
         errorLabel?.visibility = View.GONE
-        player.setMediaItem(MediaItem.fromUri(url))
-        player.prepare()
-        player.play()
-        playButton.text = "Pause"
+        playButton.text = "Loading…"
         wave.active = true
         activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel, errorLabel)
-        startMediaPoller()
+        // Resolve at the moment of use: Audius endpoints sign a fresh direct
+        // URL per request (valid ~2h), so a URL stored on the card at search
+        // time is dead by the time the user taps Play tomorrow. Resolving
+        // here (one ranged read on IO) is what keeps old cards playable;
+        // direct files (podcasts, Archive) resolve to themselves.
+        lifecycleScope.launch {
+            val fresh = withContext(Dispatchers.IO) { MediaFetchers.resolveFreshUrl(url) }
+            withContext(Dispatchers.Main) {
+                if (mediaActiveUrl != url) return@withContext // another card took over
+                player.setMediaItem(MediaItem.fromUri(fresh))
+                player.prepare()
+                player.play()
+                playButton.text = "Pause"
+                startMediaPoller()
+            }
+        }
     }
 
     private fun skipMedia(deltaMs: Long) {
@@ -3796,11 +3954,19 @@ class AiActivity : AppCompatActivity() {
             controller.systemBarsBehavior =
                 androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+        // Fill the landscape height, which is the SHORT side in portrait
+        // terms. The old long-side*9/16 height was taller than the rotated
+        // screen itself — the player overflowed its scroll parent, layout
+        // thrashed through the rotation, and the phone reported Strata as
+        // not responding. The resize is also posted so it lands after the
+        // rotation relayout, not in the middle of it.
         val metrics = resources.displayMetrics
-        val longSide = maxOf(metrics.widthPixels, metrics.heightPixels)
-        playerView.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, (longSide * 9f / 16f).toInt()
-        )
+        val shortSide = minOf(metrics.widthPixels, metrics.heightPixels)
+        playerView.post {
+            playerView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, shortSide
+            )
+        }
         videoIsFullscreen = true
         videoFullscreenButton?.text = "Exit fullscreen"
         playerView.setFullscreenButtonState(true)
@@ -3912,18 +4078,33 @@ class AiActivity : AppCompatActivity() {
         else -> Environment.DIRECTORY_DOWNLOADS
     }
 
+    // Resolve fresh, verify it really serves media, then enqueue: a signed
+    // URL from search time may be expired, and an unverified URL is how a
+    // tiny HTML error page got saved as an "unplayable video" before.
     private fun downloadMediaCard(card: MediaCard) {
         val name = mediaFileName(card, "bin")
         val mime = android.webkit.MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(card.fileExtension.lowercase())
             ?: "application/octet-stream"
-        val ok = enqueueMediaDownload(
-            card.streamOrDownloadUrl, name, downloadDirFor(card), mime, card.title
-        )
-        toast(
-            if (ok) "Downloading $name — the notification tracks it."
-            else "Could not start the download."
-        )
+        toast("Preparing $name…")
+        lifecycleScope.launch {
+            val isVideo = card.mediaType == MediaCard.TYPE_VIDEO
+            val fresh = withContext(Dispatchers.IO) {
+                val resolved = MediaFetchers.resolveFreshUrl(card.streamOrDownloadUrl)
+                if (MediaFetchers.probePlayable(resolved, video = isVideo)) resolved else null
+            }
+            withContext(Dispatchers.Main) {
+                if (fresh == null) {
+                    toast("That file couldn't be verified — try again in a moment.")
+                    return@withContext
+                }
+                val ok = enqueueMediaDownload(fresh, name, downloadDirFor(card), mime, card.title)
+                toast(
+                    if (ok) "Downloading $name — the notification tracks it."
+                    else "Could not start the download."
+                )
+            }
+        }
     }
 
     // A card of a kind this build does not know yet: still worth showing —
@@ -4104,11 +4285,36 @@ class AiActivity : AppCompatActivity() {
         val payload = card.payloadJson
         val action = payload.optString("action").lowercase()
         when {
+            payload.optString("control") == "launcher_op" -> addLauncherOpRows(cardView, card)
             action.isNotBlank() -> addSystemActionRows(cardView, payload, action)
             payload.optString("control") == MediaCard.CONTROL_LINKS -> addLinkRows(cardView, payload)
             else -> addToggleRows(cardView, payload)
         }
         content.addView(cardView)
+    }
+
+    // A launcher op card: what will happen is in the subtitle; Apply runs it
+    // through LauncherOps against the live layout and reports the outcome.
+    private fun addLauncherOpRows(cardView: LinearLayout, card: MediaCard) {
+        val payload = card.payloadJson
+        val applyButton = NovaUi.smallButton(this, "Apply") {}
+        applyButton.setOnClickListener {
+            applyButton.isEnabled = false
+            applyButton.text = "Working…"
+            lifecycleScope.launch(Dispatchers.IO) {
+                val result = runCatching {
+                    LauncherOps.execute(applicationContext, payload)
+                }.getOrElse { error ->
+                    com.supernova.launcher.Diagnostics.caught("launcher op", error)
+                    "That didn't work: ${error.message ?: "unknown error"}"
+                }
+                withContext(Dispatchers.Main) {
+                    applyButton.text = "Done"
+                    toast(result)
+                }
+            }
+        }
+        cardView.addView(applyButton)
     }
 
     // One working control for the assistant's "action" payloads: volume gets
@@ -5106,6 +5312,18 @@ class AiActivity : AppCompatActivity() {
         column.addView(NovaUi.body(this,
             "On (the default): code blocks are shown with colours for keywords, strings, " +
                 "numbers and comments. Off: plain monospace.", 13f))
+        val finalOnly = CheckBox(this).apply {
+            text = "Only deliver final results (no live streaming)"
+            isChecked = FeatureStore.aiStreamFinalOnly(this@AiActivity)
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setAiStreamFinalOnly(this@AiActivity, checked)
+            }
+        }
+        column.addView(finalOnly)
+        column.addView(NovaUi.body(this,
+            "Off (the default): replies stream in as they are written, code included. " +
+                "On: wait for the whole reply, then show it once, formatted.", 13f))
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -5809,6 +6027,7 @@ class AiActivity : AppCompatActivity() {
         // How often a playing card's bar and time follow the player, the
         // pixel cap a card's artwork is decoded to, and the QR's side.
         private const val MEDIA_POLL_MS = 500L
+        private const val LIVE_PARTIAL_THROTTLE_MS = 150L
         private const val ARTWORK_MAX_PX = 512
         private const val QR_SIZE_PX = 512
 

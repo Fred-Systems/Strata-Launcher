@@ -163,6 +163,43 @@ object AiClient {
     private const val RESUME_FREE_MS = 45_000L
     private const val RESUME_WAIT_MS = 10_000L
 
+    // Streaming twin of chat(): the reply is handed over piece by piece via
+    // onPartial (the accumulated text each time) so code can be watched as
+    // it is written. OpenAI-shaped providers stream SSE deltas, Anthropic
+    // streams its text deltas, Pollinations tries its OpenAI endpoint, and
+    // Gemini (and anything that answers JSON instead of a stream) falls
+    // back to the whole reply at once. A stream that yields nothing throws,
+    // and the caller falls back to the resumable plain call.
+    @Suppress("LongParameterList")
+    suspend fun chatStream(
+        context: Context,
+        provider: AiProvider,
+        apiKey: String,
+        model: String,
+        system: String,
+        messages: List<AiMessage>,
+        onPartial: (String) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanModel = defaultModel(provider, model)
+            when (provider.style) {
+                AiProvider.Style.POLLINATIONS -> pollinationsStream(cleanModel, system, messages, onPartial)
+                AiProvider.Style.ANTHROPIC -> anthropicStream(provider, apiKey, cleanModel, system, messages, onPartial)
+                AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages)
+                    .also { onPartial(it) }
+                else -> {
+                    val base = provider.base(context)
+                    if (base.isBlank()) throw IllegalStateException("Add your server address in provider settings")
+                    openAiStream(
+                        base.trimEnd('/'), apiKey, cleanModel, system, messages,
+                        thinking = FeatureStore.thinkingLevel(context, provider.name),
+                        onPartial = onPartial
+                    )
+                }
+            }
+        }
+    }
+
     private fun pollinationsChat(model: String, system: String, messages: List<AiMessage>): String {
         val all = mutableListOf<AiMessage>()
         if (system.isNotBlank()) all += AiMessage("system", system)
@@ -183,10 +220,9 @@ object AiClient {
         } else body
     }
 
-    private fun openAiChat(
-        base: String, key: String, model: String, system: String, messages: List<AiMessage>,
-        thinking: String = ""
-    ): String {
+    private fun openAiPayload(
+        model: String, system: String, messages: List<AiMessage>, thinking: String, stream: Boolean
+    ): JSONObject {
         val all = mutableListOf<AiMessage>()
         if (system.isNotBlank()) all += AiMessage("system", system)
         all += messages
@@ -209,11 +245,123 @@ object AiClient {
         // Providers that take a reasoning effort get the level the user set;
         // the ones that don't ignore it.
         if (thinking.isNotBlank()) payload.put("reasoning_effort", thinking.lowercase())
+        if (stream) payload.put("stream", true)
+        return payload
+    }
+
+    private fun openAiChat(
+        base: String, key: String, model: String, system: String, messages: List<AiMessage>,
+        thinking: String = ""
+    ): String {
+        val payload = openAiPayload(model, system, messages, thinking, stream = false)
         val body = httpPost("$base/chat/completions", payload.toString(), bearer(key))
         val choices = JSONObject(body).optJSONArray("choices") ?: throw IllegalStateException("No reply from provider")
         return choices.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty()
             .ifBlank { choices.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty() }
             .ifBlank { throw IllegalStateException("Empty reply from provider") }
+    }
+
+    // OpenAI-shaped SSE: "data: {choices:[{delta:{content}}]}" lines until
+    // [DONE]. A provider that ignores stream:true answers one JSON line —
+    // handled by parsing a leading "{" the same way.
+    @Suppress("LongParameterList")
+    private fun openAiStream(
+        base: String, key: String, model: String, system: String, messages: List<AiMessage>,
+        thinking: String, onPartial: (String) -> Unit
+    ): String {
+        val payload = openAiPayload(model, system, messages, thinking, stream = true)
+        val acc = StringBuilder()
+        httpPostStream("$base/chat/completions", payload.toString(), bearer(key)) { line ->
+            val data = line.removePrefix("data:").trim()
+            if (data.isEmpty() || data == "[DONE]") return@httpPostStream
+            runCatching {
+                val json = JSONObject(data)
+                val delta = json.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("delta")?.optString("content").orEmpty()
+                val whole = json.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("message")?.optString("content").orEmpty()
+                if (delta.isNotEmpty()) {
+                    acc.append(delta)
+                    onPartial(acc.toString())
+                } else if (whole.isNotEmpty() && acc.isEmpty()) {
+                    acc.append(whole)
+                    onPartial(acc.toString())
+                }
+            }
+        }
+        return acc.toString().ifBlank { throw IllegalStateException("Empty reply from provider") }
+    }
+
+    // Pollinations' OpenAI endpoint streams like any OpenAI-shaped server;
+    // when it does not, the plain text call answers whole.
+    private fun pollinationsStream(
+        model: String, system: String, messages: List<AiMessage>, onPartial: (String) -> Unit
+    ): String {
+        val streamed = runCatching {
+            val all = mutableListOf<AiMessage>()
+            if (system.isNotBlank()) all += AiMessage("system", system)
+            all += messages
+            val payload = JSONObject()
+                .put("model", model)
+                .put("private", true)
+                .put("stream", true)
+                .put("messages", JSONArray(all.map {
+                    JSONObject().put("role", it.role).put("content", it.text)
+                }))
+            val acc = StringBuilder()
+            httpPostStream("https://text.pollinations.ai/openai", payload.toString(), emptyMap()) { line ->
+                val data = line.removePrefix("data:").trim()
+                if (data.isEmpty() || data == "[DONE]") return@httpPostStream
+                runCatching {
+                    val delta = JSONObject(data).optJSONArray("choices")?.optJSONObject(0)
+                        ?.optJSONObject("delta")?.optString("content").orEmpty()
+                    if (delta.isNotEmpty()) {
+                        acc.append(delta)
+                        onPartial(acc.toString())
+                    }
+                }
+            }
+            acc.toString()
+        }.getOrNull().orEmpty()
+        if (streamed.isNotBlank()) return streamed
+        return pollinationsChat(model, system, messages).also { onPartial(it) }
+    }
+
+    // Anthropic SSE: content_block_delta events carry the text pieces.
+    @Suppress("LongParameterList")
+    private fun anthropicStream(
+        p: AiProvider, key: String, model: String, system: String, messages: List<AiMessage>,
+        onPartial: (String) -> Unit
+    ): String {
+        val payload = JSONObject()
+            .put("model", model)
+            .put("max_tokens", 4096)
+            .put("stream", true)
+            .put("messages", JSONArray(messages.map { msg ->
+                JSONObject()
+                    .put("role", if (msg.role == "assistant") "assistant" else "user")
+                    .put("content", msg.text)
+            }))
+        if (system.isNotBlank()) payload.put("system", system)
+        val acc = StringBuilder()
+        httpPostStream(
+            "${p.baseUrl}/messages", payload.toString(),
+            anthropicHeaders(key) + mapOf("Accept" to "text/event-stream")
+        ) { line ->
+            val data = line.removePrefix("data:").trim()
+            if (data.isEmpty() || data == "[DONE]") return@httpPostStream
+            runCatching {
+                val json = JSONObject(data)
+                if (json.optString("type") == "content_block_delta") {
+                    val text = json.optJSONObject("delta")?.optString("text").orEmpty()
+                    if (text.isNotEmpty()) {
+                        acc.append(text)
+                        onPartial(acc.toString())
+                    }
+                }
+            }
+        }
+        return acc.toString().ifBlank { throw IllegalStateException("Empty reply from Claude") }
     }
 
     private fun anthropicChat(p: AiProvider, key: String, model: String, system: String, messages: List<AiMessage>): String {
@@ -429,6 +577,26 @@ object AiClient {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(json) }
             return readBody(conn)
         } finally { conn.disconnect() }
+    }
+
+    // POST and hand back each response line as it arrives (SSE streams):
+    // a non-200 answer throws with its body, like the plain calls.
+    private fun httpPostStream(
+        url: String, json: String, headers: Map<String, String>, onLine: (String) -> Unit
+    ) {
+        val conn = open(url, "POST", headers + mapOf("Content-Type" to "application/json"))
+        conn.doOutput = true
+        conn.readTimeout = 180_000
+        try {
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(json) }
+            if (conn.responseCode !in 200..299) {
+                val text = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+                throw IllegalStateException("HTTP ${conn.responseCode}: ${text.take(300)}")
+            }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).forEachLine(onLine)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun httpBytes(url: String): ByteArray {

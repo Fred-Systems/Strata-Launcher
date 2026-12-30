@@ -7411,6 +7411,30 @@ class LauncherActivity :
         }
     }
 
+    // One-place swap for a held apps-area app, by identity (the menu's
+    // guaranteed alternative to the drag): the app's current displayed
+    // index is re-found here, so a redraw since the hold cannot send a
+    // different app travelling.
+    private fun moveAppsAreaAppBy(
+        widgetId: Int,
+        app: com.supernova.launcher.features.CarouselApp,
+        delta: Int
+    ) {
+        val displayed = com.supernova.launcher.features.AppsAreaWidgetProvider
+            .displayedApps(this, widgetId)
+        val from = displayed.indexOfFirst {
+            it.packageName == app.packageName && it.className == app.className
+        }
+        if (from < 0) return
+        val to = from + delta
+        if (to !in displayed.indices) return
+        val moved = com.supernova.launcher.features.AppsAreaWidgetProvider
+            .moveAppToDisplayed(this, widgetId, app, to)
+        if (moved) {
+            com.supernova.launcher.features.AppsAreaWidgetProvider.refresh(this, widgetId)
+        }
+    }
+
     // What a held app in the apps area offers: its own edits, and the widget
     // it sits in.
     private fun appsAreaAppMenu(
@@ -7427,6 +7451,15 @@ class LauncherActivity :
         }
         menu.addRow(getString(R.string.edit), R.drawable.ic_menu_edit) {
             AppEditSheet.show(this, lifecycleScope, viewModel, launchable, ::pickPhoto)
+        }
+        // Swap by one place, by identity: the drag swap stays the primary
+        // gesture, but on phones whose digitizer makes the drop land
+        // nowhere these always move the held app exactly one cell.
+        menu.addRow("Move left", R.drawable.ic_menu_edit) {
+            moveAppsAreaAppBy(widgetId, app, -1)
+        }
+        menu.addRow("Move right", R.drawable.ic_menu_edit) {
+            moveAppsAreaAppBy(widgetId, app, 1)
         }
         menu.addRow(getString(R.string.remove), R.drawable.ic_menu_remove_item, MenuPlace.REMOVE) {
             com.supernova.launcher.features.AppsAreaWidgetProvider

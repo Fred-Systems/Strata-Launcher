@@ -229,6 +229,16 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
             super.setOutlineProvider(ViewOutlineProvider.BACKGROUND)
             super.setClipToOutline(false)
         }
+        // A plate-less (third-party) widget with a radius in effect draws
+        // through a software layer: on modified ROMs the hardware canvas
+        // quietly drops the path clip in dispatchDraw (and resets the
+        // outline on apply), which is how those widgets stayed square no
+        // matter what the radius said. Software rendering always honours
+        // the clip; the cost is a widget-sized bitmap, paid only here.
+        val needsSoftwareClip = pinned && !plate.draw && !squareCorners &&
+            !cardInset.inUse && effectiveCornerPx() > 0f
+        val wanted = if (needsSoftwareClip) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE
+        if (layerType != wanted) setLayerType(wanted, null)
     }
 
     // The plate the launcher drew behind the widget's own content, set by
@@ -240,6 +250,9 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     fun setPlate(spec: com.supernova.launcher.features.WidgetPlates.Plate) {
         if (plate == spec) return
         plate = spec
+        // The layer choice above depends on having a plate, so re-assert
+        // the whole corner treatment whenever the plate changes.
+        applyCornerClip()
         invalidate()
     }
 

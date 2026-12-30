@@ -643,6 +643,14 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun setCodeHighlighting(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("ai_code_highlight", on).apply()
 
+    // Streaming replies: by default the answer appears piece by piece as the
+    // model writes it (code included). "Only final results" waits for the
+    // whole reply and shows it once, formatted.
+    fun aiStreamFinalOnly(context: Context): Boolean =
+        prefs(context).getBoolean("ai_stream_final_only", false)
+    fun setAiStreamFinalOnly(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("ai_stream_final_only", on).apply()
+
     // -- Widget corners -------------------------------------------------------
     // Whether every widget (third party included) is clipped to the same
     // Strata corner radius by default. Off: only the per-widget pick applies

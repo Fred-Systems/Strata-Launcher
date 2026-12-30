@@ -589,7 +589,7 @@ object MediaSearch {
         if (query.isBlank()) return null
         val show = MediaFetchers.searchPodcastShow(query) ?: return null
         val episodes = MediaFetchers.podcastEpisodes(show.feedUrl)
-        val episode = MediaFetchers.pickEpisode(episodes, episodeQuery)
+        val episode = MediaFetchers.playableEpisode(episodes, episodeQuery)
             ?: return MediaSearchResult(
                 "I found the show \"${show.name}\" but it has no downloadable episodes right now.",
                 emptyList()
