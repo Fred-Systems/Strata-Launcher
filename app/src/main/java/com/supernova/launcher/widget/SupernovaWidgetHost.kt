@@ -229,16 +229,6 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
             super.setOutlineProvider(ViewOutlineProvider.BACKGROUND)
             super.setClipToOutline(false)
         }
-        // A plate-less (third-party) widget with a radius in effect draws
-        // through a software layer: on modified ROMs the hardware canvas
-        // quietly drops the path clip in dispatchDraw (and resets the
-        // outline on apply), which is how those widgets stayed square no
-        // matter what the radius said. Software rendering always honours
-        // the clip; the cost is a widget-sized bitmap, paid only here.
-        val needsSoftwareClip = pinned && !plate.draw && !squareCorners &&
-            !cardInset.inUse && effectiveCornerPx() > 0f
-        val wanted = if (needsSoftwareClip) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE
-        if (layerType != wanted) setLayerType(wanted, null)
     }
 
     // The plate the launcher drew behind the widget's own content, set by
@@ -250,63 +240,51 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     fun setPlate(spec: com.supernova.launcher.features.WidgetPlates.Plate) {
         if (plate == spec) return
         plate = spec
-        // The layer choice above depends on having a plate, so re-assert
-        // the whole corner treatment whenever the plate changes.
-        applyCornerClip()
         invalidate()
     }
 
     private val plateFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val plateStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
-    // The rounded clip a widget's content is drawn through: the same shape
-    // as the outline, cut at the canvas level so it cannot be undone by
-    // anything the framework or the widget's own content does to the
-    // outline (a modified ROM's corner enforcement, an apply that resets
-    // it) — third-party widgets, which have no plate of their own to round
-    // against, stayed square that way however the radius was set.
-    private val cornerClipPath = android.graphics.Path()
-    private var cornerClipW = -1
-    private var cornerClipH = -1
-    private var cornerClipR = -1f
+    // The anti-aliased round-rect used to mask a plate-less (third-party)
+    // widget's content into the same smooth corner a Strata widget's plate
+    // draws. DST_IN keeps what is inside the rect and erases the rest; the
+    // paint's anti-aliasing is what makes the edge as smooth as the plate
+    // instead of the hard cut a path clip leaves.
+    private val cornerMask = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+    }
 
-    // The radius in effect for the clip: the card inset's while it lasts,
-    // zero for a square (fullscreen) widget, the chosen radius otherwise —
-    // the same decision the outline makes, so the two never disagree.
+    // The radius in effect: the card inset's while it lasts, zero for a
+    // square (fullscreen) widget, the chosen radius otherwise — the same
+    // decision the outline makes, so the two never disagree.
     private fun effectiveCornerPx(): Float = when {
         cardInset.inUse -> cardInset.radius
         squareCorners -> 0f
         else -> cornerRadiusPx
     }
 
-    // True when the canvas was clipped (and must be restored).
-    private fun clipToCorners(canvas: Canvas): Boolean {
-        val radius = effectiveCornerPx().coerceAtMost(minOf(width, height) / 2f)
-        if (radius <= 0f || width <= 0 || height <= 0) return false
-        if (width != cornerClipW || height != cornerClipH || radius != cornerClipR) {
-            cornerClipW = width
-            cornerClipH = height
-            cornerClipR = radius
-            cornerClipPath.reset()
-            cornerClipPath.addRoundRect(
-                0f, 0f, width.toFloat(), height.toFloat(), radius, radius,
-                android.graphics.Path.Direction.CW
-            )
-        }
-        canvas.save()
-        canvas.clipPath(cornerClipPath, android.graphics.Region.Op.INTERSECT)
-        return true
-    }
-
     override fun dispatchDraw(canvas: Canvas) {
         if (plate.draw && !squareCorners && !cardInset.inUse) drawPlate(canvas)
-        // Clip at the canvas level as well as by outline: the outline is
-        // kept (it is the anti-aliased shape on newer platforms), but a
-        // host whose platform drops or resets it still rounds — a plate-
-        // less (third-party) widget's corners especially.
-        val clipped = clipToCorners(canvas)
-        super.dispatchDraw(canvas)
-        if (clipped) canvas.restore()
+        val radius = effectiveCornerPx().coerceAtMost(minOf(width, height) / 2f)
+        // A Strata widget's own plate is already a smooth rounded card, and
+        // the outline clips its content; a plate-less widget has neither on
+        // a ROM that drops the outline, so its content is masked here into
+        // the same shape — drawn into a layer, then erased outside an
+        // anti-aliased round rect. A drawing operation every canvas honours,
+        // and smooth rather than cut.
+        val hasArea = width > 0 && height > 0
+        if (hasArea && !plate.draw && radius > 0f) {
+            val layer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+            super.dispatchDraw(canvas)
+            cornerMask.xfermode =
+                android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+            canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, cornerMask)
+            cornerMask.xfermode = null
+            canvas.restoreToCount(layer)
+        } else {
+            super.dispatchDraw(canvas)
+        }
     }
 
     @Suppress("MagicNumber")

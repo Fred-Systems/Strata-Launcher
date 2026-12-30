@@ -168,6 +168,9 @@ class AiActivity : AppCompatActivity() {
     // The live streaming bubble: while a reply streams in, its text so far
     // shows in a plain bubble at the end of the chat (code appearing as it
     // is written), replaced by the formatted stored reply when it lands.
+    // The bubble is only added once there is text in it (no empty bubble on
+    // send) and is re-added after any chat rebuild while a stream runs.
+    private var liveBubbleActive: Boolean = false
     private var liveBubbleView: LinearLayout? = null
     private var liveBubbleText: TextView? = null
     @Volatile private var livePartialLatest: String = ""
@@ -176,6 +179,9 @@ class AiActivity : AppCompatActivity() {
     private val liveBubbleTick = object : Runnable {
         override fun run() {
             livePartialScheduled = false
+            if (!liveBubbleActive) return
+            // Main thread: the bubble appears with its first text here.
+            ensureLiveBubbleView()
             liveBubbleText?.text = livePartialLatest
             scrollChatToBottom()
         }
@@ -204,9 +210,9 @@ class AiActivity : AppCompatActivity() {
         // the chat back to panning instead.
         applyComposerKeyboardMode()
         AgentActivityLog.attach(applicationContext)
-        // The media cards' APK installs watch their own downloads; the
-        // receiver lives and dies with this screen.
-        apkDownloadHelper = ApkDownloadHelper(this).also { it.register() }
+        // The media cards' APK actions fetch over HTTP (MediaStore for the
+        // public copy, the cache for the installer); no download receiver.
+        apkDownloadHelper = ApkDownloadHelper(this)
         projectionLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
@@ -432,12 +438,12 @@ class AiActivity : AppCompatActivity() {
         AgentStopButton.hide()
         if (recorder.isRecording) recorder.stopAndSave(this)
         clearLiveBubble()
-        // The chat's media player and its download watcher go with it.
+        // The chat's media player goes with it; the APK helper holds no
+        // receiver of its own any more.
         mediaPollTick?.let { mediaPoller.removeCallbacks(it) }
         mediaPollTick = null
         exoPlayer?.release()
         exoPlayer = null
-        apkDownloadHelper?.unregister()
         apkDownloadHelper = null
         super.onDestroy()
     }
@@ -709,9 +715,15 @@ class AiActivity : AppCompatActivity() {
             background = getDrawable(R.drawable.bg_search_card)
             setPadding(NovaUi.dp(this@AiActivity, 4), NovaUi.dp(this@AiActivity, 4),
                 NovaUi.dp(this@AiActivity, 4), NovaUi.dp(this@AiActivity, 4))
+            // A soft lift off the page, the way the floating composers do.
+            elevation = NovaUi.dp(this@AiActivity, 3).toFloat()
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+            ).apply {
+                topMargin = NovaUi.dp(this@AiActivity, 8)
+                marginStart = NovaUi.dp(this@AiActivity, 2)
+                marginEnd = NovaUi.dp(this@AiActivity, 2)
+            }
         }
         val hintName = FeatureStore.aiName(this).ifBlank { "Strata" }
         input = EditText(this).apply {
@@ -960,15 +972,15 @@ class AiActivity : AppCompatActivity() {
                 val column = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = android.view.Gravity.END
-                    setPadding(NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 3),
-                        NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 3))
+                    setPadding(NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 5),
+                        NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 5))
                     setOnLongClickListener { hold(); true }
                 }
                 val bubble = TextView(this).apply {
                     text = msg.text
                     textSize = 15f
                     setTextColor(android.graphics.Color.WHITE)
-                    setLineSpacing(0f, 1.2f)
+                    setLineSpacing(0f, MSG_LINE_SPACING)
                     setBackgroundResource(R.drawable.bg_nova_bubble_user)
                 }
                 val widthPixels = resources.displayMetrics.widthPixels
@@ -990,8 +1002,8 @@ class AiActivity : AppCompatActivity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = android.view.Gravity.TOP
-                    setPadding(NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 4),
-                        NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 4))
+                    setPadding(NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 6),
+                        NovaUi.dp(this@AiActivity, 6), NovaUi.dp(this@AiActivity, 6))
                     setOnLongClickListener { hold(); true }
                 }
                 row.addView(smallAvatar())
@@ -1038,6 +1050,11 @@ class AiActivity : AppCompatActivity() {
             if (index == agentAnchorIndex && ::livePanel.isInitialized) {
                 messagesColumn.addView(livePanel)
             }
+        }
+        // A stream still running: this rebuild just removed its bubble with
+        // every other view, so put it back at the end with the text so far.
+        if (liveBubbleActive && livePartialLatest.isNotBlank()) {
+            ensureLiveBubbleView()
         }
         // Scroll after layout, not just after a post: the rebuild has just
         // swapped every child, and scrolling against the pre-layout height
@@ -2027,7 +2044,7 @@ class AiActivity : AppCompatActivity() {
     private fun styledText(body: String): TextView = TextView(this).apply {
         textSize = 15f
         setTextColor(android.graphics.Color.WHITE)
-        setLineSpacing(0f, 1.25f)
+        setLineSpacing(0f, 1.32f)
         val spans = android.text.SpannableStringBuilder()
         val lines = body.lines()
         lines.forEachIndexed { index, rawLine ->
@@ -2958,11 +2975,19 @@ class AiActivity : AppCompatActivity() {
     // A plain bubble at the chat's end holding the reply's text so far,
     // updated on a throttle from whichever thread the stream arrives on.
     // The stored, formatted reply replaces it wholesale when it lands.
+    // Nothing is shown until there is text: an empty bubble on send is noise,
+    // and a reply that never streams (final-results-only, a fallback) never
+    // shows one at all.
 
-    @Suppress("MagicNumber")
+    /** Marks a stream as running; the bubble itself appears with its first text. */
     private fun showLiveBubble() {
         clearLiveBubble()
-        if (!::messagesColumn.isInitialized) return
+        liveBubbleActive = true
+    }
+
+    @Suppress("MagicNumber")
+    private fun ensureLiveBubbleView() {
+        if (liveBubbleView != null || !::messagesColumn.isInitialized) return
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundResource(R.drawable.bg_nova_bubble_ai)
@@ -2974,7 +2999,7 @@ class AiActivity : AppCompatActivity() {
         val text = TextView(this).apply {
             textSize = 15f
             setTextColor(android.graphics.Color.WHITE)
-            setLineSpacing(0f, 1.25f)
+            setLineSpacing(0f, 1.32f)
         }
         bubble.addView(text)
         val widthPixels = resources.displayMetrics.widthPixels
@@ -2990,18 +3015,23 @@ class AiActivity : AppCompatActivity() {
         )
         liveBubbleView = bubble
         liveBubbleText = text
-        if (livePartialLatest.isNotEmpty()) text.text = livePartialLatest
+        text.text = livePartialLatest
         scrollChatToBottom()
     }
 
+    // Runs on the stream's IO thread: it only records the text and schedules
+    // the (throttled) main-thread tick that does the view work — never touch
+    // the hierarchy from here.
     private fun updateLivePartial(partial: String) {
         livePartialLatest = partial
+        if (partial.isBlank()) return
         if (livePartialScheduled) return
         livePartialScheduled = true
         liveBubbleHandler.postDelayed(liveBubbleTick, LIVE_PARTIAL_THROTTLE_MS)
     }
 
     private fun clearLiveBubble() {
+        liveBubbleActive = false
         liveBubbleHandler.removeCallbacks(liveBubbleTick)
         livePartialScheduled = false
         liveBubbleView?.let { (it.parent as? ViewGroup)?.removeView(it) }
@@ -4129,10 +4159,11 @@ class AiActivity : AppCompatActivity() {
     }
 
     // An app card with its two actions: "Download APK" saves the file into
-    // Downloads and stops there; "Install" (or "Open App" when it is already
-    // installed) checks the unknown-sources right, reuses a file already in
-    // Downloads when there is one, and hands the apk to Android's installer
-    // when the download completes.
+    // Downloads (over HTTP into MediaStore, the path this phone honours) and
+    // stops there; "Install" (or "Open App" when it is already installed)
+    // checks the unknown-sources right, fetches the apk into the cache — or
+    // reuses one an earlier tap left there — and hands it to Android's
+    // installer.
     private fun addApkCard(content: LinearLayout, card: MediaCard) {
         val cardView = mediaCardShell(card, artworkPx = 48)
         val installed = card.packageName.isNotBlank() &&
@@ -4146,11 +4177,19 @@ class AiActivity : AppCompatActivity() {
         actions.addView(
             NovaUi.smallButton(this, "Download APK") {
                 val name = mediaFileName(card, "apk")
-                val id = apkDownloadHelper?.downloadOnly(card.streamOrDownloadUrl, name) ?: -1L
-                toast(
-                    if (id != -1L) "Downloading $name to Downloads."
-                    else "Could not start the download."
-                )
+                val helper = apkDownloadHelper
+                if (helper == null) {
+                    toast("Could not start the download.")
+                    return@smallButton
+                }
+                toast("Downloading $name to Downloads…")
+                lifecycleScope.launch {
+                    val result = runCatching { helper.downloadToDownloads(card.streamOrDownloadUrl, name) }
+                    toast(
+                        result.getOrNull()?.let { "Saved $name to Downloads." }
+                            ?: "Could not download $name: ${result.exceptionOrNull()?.message ?: "unknown error"}"
+                    )
+                }
             }
         )
         if (!installed) {
@@ -4163,16 +4202,20 @@ class AiActivity : AppCompatActivity() {
     private fun installApkCard(card: MediaCard) {
         val helper = apkDownloadHelper ?: return
         val name = mediaFileName(card, "apk")
-        // A file an earlier tap already saved: straight to the installer.
-        helper.existingDownload(name)?.let { file ->
+        // A file an earlier tap already fetched: straight to the installer.
+        helper.cachedApk(name)?.let { file ->
             helper.installFile(file)
             return
         }
-        val started = helper.downloadAndInstall(card.streamOrDownloadUrl, name)
-        toast(
-            if (started) "Downloading $name — the installer opens when it lands."
-            else "Allow installs from Strata first, then tap Install again."
-        )
+        toast("Downloading $name — the installer opens when it lands.")
+        lifecycleScope.launch {
+            val started = runCatching {
+                helper.downloadAndInstall(card.streamOrDownloadUrl, name)
+            }.getOrDefault(false)
+            if (!started) {
+                toast("Allow installs from Strata first, then tap Install again.")
+            }
+        }
     }
 
     // An ebook card: Read opens the built-in EPUB reader right in the chat
@@ -4270,6 +4313,20 @@ class AiActivity : AppCompatActivity() {
                     NovaMedia.setWallpaper(this@AiActivity, bitmap, target)
                     true
                 }.getOrDefault(false)
+                if (ok) {
+                    // This screen now has a wallpaper of the user's own: the
+                    // weather picture stops going there (the other screen
+                    // keeps getting it), and a static apply replaces any
+                    // live wallpaper.
+                    when (target) {
+                        android.app.WallpaperManager.FLAG_SYSTEM ->
+                            FeatureStore.setWeatherWpAutoHome(this@AiActivity, false)
+                        android.app.WallpaperManager.FLAG_LOCK ->
+                            FeatureStore.setWeatherWpAutoLock(this@AiActivity, false)
+                    }
+                    FeatureStore.setLiveWallpaperOn(this@AiActivity, false)
+                    FeatureStore.markOurWallpaperSet(this@AiActivity)
+                }
                 toast(if (ok) "Wallpaper set." else "This phone would not take that wallpaper.")
             }
         }
@@ -6028,6 +6085,7 @@ class AiActivity : AppCompatActivity() {
         // pixel cap a card's artwork is decoded to, and the QR's side.
         private const val MEDIA_POLL_MS = 500L
         private const val LIVE_PARTIAL_THROTTLE_MS = 150L
+        private const val MSG_LINE_SPACING = 1.3f
         private const val ARTWORK_MAX_PX = 512
         private const val QR_SIZE_PX = 512
 

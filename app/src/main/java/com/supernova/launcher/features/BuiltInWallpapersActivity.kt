@@ -340,10 +340,19 @@ class BuiltInWallpapersActivity : AppCompatActivity() {
         val appliedLabel = applied.takeIf { it.isNotBlank() }
             ?.let { " Applied now: ${WeatherWallpapers.labelOf(it)}." }.orEmpty()
         val live = if (FeatureStore.liveWallpaperOn(this)) " Live weather wallpaper is on." else ""
+        // A screen given a wallpaper of the user's own keeps it: the weather
+        // picture only goes to the screens that have not opted out.
+        val overridden = buildString {
+            if (!FeatureStore.weatherWpAutoHome(this@BuiltInWallpapersActivity)) append("home ")
+            if (!FeatureStore.weatherWpAutoLock(this@BuiltInWallpapersActivity)) append("lock ")
+        }.trim()
         return if (FeatureStore.weatherWpMode(this) == "off") {
             "Auto is off (your own wallpaper is set, so it stays put).$appliedLabel Tap “Use weather auto” to turn it back on.$live"
         } else if (FeatureStore.weatherWpMode(this) == "manual") {
             "Auto is off (a weather picture was picked by hand).$appliedLabel Tap “Use weather auto” to turn it back on.$live"
+        } else if (overridden.isNotEmpty()) {
+            "Auto is on for the screens you have not changed — your own wallpaper stays on ${overridden}." +
+                "$appliedLabel$live"
         } else {
             "Auto is on — now: ${WeatherWallpapers.currentStateLabel(this)}.$appliedLabel$live"
         }

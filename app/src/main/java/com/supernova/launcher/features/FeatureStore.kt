@@ -794,6 +794,19 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun setWeatherWpFetchedAt(context: Context, at: Long) =
         prefs(context).edit().putLong("weather_wp_fetched_at", at).apply()
 
+    // Per-screen weather-auto opt-out: once a wallpaper of the user's own is
+    // set on the home or the lock screen, that screen stops taking the
+    // weather picture (the other keeps getting it). Both start on, so the
+    // weather wallpaper behaves as before until something overrides it.
+    fun weatherWpAutoHome(context: Context): Boolean =
+        prefs(context).getBoolean("weather_wp_auto_home", true)
+    fun setWeatherWpAutoHome(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("weather_wp_auto_home", on).apply()
+    fun weatherWpAutoLock(context: Context): Boolean =
+        prefs(context).getBoolean("weather_wp_auto_lock", true)
+    fun setWeatherWpAutoLock(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("weather_wp_auto_lock", on).apply()
+
     // Where the weather wallpaper goes, and which areas blur it: the last
     // choice from the targets dialog, reused by every later auto apply.
     // Packed as home,lock,drawer,homeBlur,lockBlur,drawerBlur (1/0), then

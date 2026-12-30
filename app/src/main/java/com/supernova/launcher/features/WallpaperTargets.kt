@@ -104,7 +104,11 @@ object WallpaperTargets {
             FeatureStore.markOurWallpaperSet(context)
         }
         if (ok && choice.any() && turnOffWeatherAuto) {
-            FeatureStore.setWeatherWpMode(context, "off")
+            // The user's own picture goes where they ticked; those screens
+            // stop taking the weather picture, the rest keep it. A static
+            // apply replaces any live wallpaper, so the live flag clears.
+            if (choice.home) FeatureStore.setWeatherWpAutoHome(context, false)
+            if (choice.lock) FeatureStore.setWeatherWpAutoLock(context, false)
             FeatureStore.setLiveWallpaperOn(context, false)
         }
         return ok && choice.any()

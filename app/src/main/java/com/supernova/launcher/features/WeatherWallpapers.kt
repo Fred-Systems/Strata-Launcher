@@ -203,6 +203,10 @@ object WeatherWallpapers {
             if (manual) {
                 FeatureStore.setWeatherWpMode(context, "manual")
                 FeatureStore.setWeatherWpManualFile(context, file)
+                // The user chose the weather picture for these screens, so
+                // any earlier "leave me alone" on them is lifted.
+                if (choice.home) FeatureStore.setWeatherWpAutoHome(context, true)
+                if (choice.lock) FeatureStore.setWeatherWpAutoLock(context, true)
             } else {
                 FeatureStore.setWeatherWpMode(context, "auto")
             }
@@ -212,22 +216,33 @@ object WeatherWallpapers {
 
     // Auto mode, silently: apply the resolved file only when it differs
     // from the one already applied. No messages of any kind. A live
-    // wallpaper stays live: nothing static is applied over it.
+    // wallpaper stays live: nothing static is applied over it. Screens the
+    // user has given a wallpaper of their own are left alone (their
+    // weather-auto flag is off); the others keep the weather picture.
     suspend fun applyAuto(
         context: Context,
         choice: WallpaperChoice = FeatureStore.weatherWpChoice(context)
     ): Result<String> = withContext(Dispatchers.IO) {
         val file = resolveFile(context, null)
+        val effective = choice.copy(
+            home = choice.home && FeatureStore.weatherWpAutoHome(context),
+            lock = choice.lock && FeatureStore.weatherWpAutoLock(context)
+        )
+        // Nothing left to apply: every chosen screen has a wallpaper of the
+        // user's own on it. The weather mode stays as it is; this is a no-op.
+        if (!effective.home && !effective.lock && !effective.drawer) {
+            return@withContext Result.success(file)
+        }
         // Skip only when the same picture went up with the same choice:
         // ticking the lock screen (or a blur) later must still apply.
         if (file == FeatureStore.weatherWpApplied(context) &&
             FeatureStore.weatherWpMode(context) == "auto" &&
-            FeatureStore.weatherWpAppliedChoice(context) == FeatureStore.packedChoice(choice)
+            FeatureStore.weatherWpAppliedChoice(context) == FeatureStore.packedChoice(effective)
         ) {
             return@withContext Result.success(file)
         }
         FeatureStore.setWeatherWpMode(context, "auto")
-        applyFile(context, file, choice, manual = false)
+        applyFile(context, file, effective, manual = false)
     }
 
     // Step 1 of every unlock/open check: the time bucket from the last
@@ -273,6 +288,10 @@ object WeatherWallpapers {
         choice: WallpaperChoice = FeatureStore.weatherWpChoice(context)
     ): Result<String> = withContext(Dispatchers.IO) {
         FeatureStore.setWeatherWpMode(context, "auto")
+        // Turning the weather wallpaper back on means the user wants it on
+        // their screens again: lift any earlier per-screen opt-outs.
+        FeatureStore.setWeatherWpAutoHome(context, true)
+        FeatureStore.setWeatherWpAutoLock(context, true)
         val weather = GeoWeather.weather(context).getOrNull()
         if (weather != null) {
             FeatureStore.setWeatherWpConditionCode(context, weather.code)
