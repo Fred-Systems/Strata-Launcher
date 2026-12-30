@@ -1,0 +1,106 @@
+package com.supernova.launcher.features.media
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+// The one structured thing the chat's media system passes around: a card's
+// whole payload, from the fetcher that resolved it to the view that renders
+// it. It rides in an assistant message as a MEDIA_CARD_JSON line (the same
+// way a chart rides as CHART_JSON), so a card survives the chat being
+// reopened — the message store keeps the text, the card is re-parsed from it.
+//
+// One "type": "media_card" envelope for every kind, with mediaType picking
+// the card's shape (the chat renders each mode from the same fields):
+// audio, video, apk, ebook, wallpaper, system_control, local_finder,
+// utility. Everything a mode needs beyond the shared fields goes in
+// payloadJson (a recipe's ingredients, a weather reading, a contact's
+// number, the text a QR encodes), so no mode needs a new column here.
+data class MediaCard(
+    val mediaType: String,
+    val title: String,
+    val subtitle: String = "",
+    val artworkUrl: String = "",
+    val streamOrDownloadUrl: String = "",
+    val fileExtension: String = "",
+    val versionName: String = "",
+    val packageName: String = "",
+    val isLiveStream: Boolean = false,
+    val payloadJson: JSONObject = JSONObject()
+) {
+    val types: Set<String>
+        get() = setOf(
+            TYPE_AUDIO, TYPE_VIDEO, TYPE_APK, TYPE_EBOOK,
+            TYPE_WALLPAPER, TYPE_SYSTEM_CONTROL, TYPE_LOCAL_FINDER, TYPE_UTILITY
+        )
+
+    fun toJson(): JSONObject {
+        val json = JSONObject()
+        json.put("type", "media_card")
+        json.put("mediaType", mediaType)
+        json.put("title", title)
+        json.put("subtitle", subtitle)
+        json.put("artworkUrl", artworkUrl)
+        json.put("streamOrDownloadUrl", streamOrDownloadUrl)
+        json.put("fileExtension", fileExtension)
+        if (versionName.isNotBlank()) json.put("versionName", versionName)
+        if (packageName.isNotBlank()) json.put("packageName", packageName)
+        if (isLiveStream) json.put("isLiveStream", true)
+        if (payloadJson.length() > 0) json.put("payloadJson", payloadJson)
+        return json
+    }
+
+    companion object {
+        const val TYPE_AUDIO = "audio"
+        const val TYPE_VIDEO = "video"
+        const val TYPE_APK = "apk"
+        const val TYPE_EBOOK = "ebook"
+        const val TYPE_WALLPAPER = "wallpaper"
+        const val TYPE_SYSTEM_CONTROL = "system_control"
+        const val TYPE_LOCAL_FINDER = "local_finder"
+        const val TYPE_UTILITY = "utility"
+
+        // The utility card's sub-kinds, in payloadJson's "utility" field.
+        const val UTIL_WEATHER = "weather"
+        const val UTIL_RECIPE = "recipe"
+        const val UTIL_CURRENCY_MATH = "currency_math"
+        const val UTIL_QR = "qr_code"
+
+        // The local-finder card's sub-kinds, in payloadJson's "finder" field.
+        const val FINDER_FILES = "files"
+        const val FINDER_CONTACTS = "contacts"
+
+        // The system-control card's shapes, in payloadJson's "control" field.
+        const val CONTROL_TOGGLES = "toggles"
+        const val CONTROL_LINKS = "links"
+
+        private const val MAX_CARDS_PER_MESSAGE = 6
+
+        @Suppress("ReturnCount")
+        fun fromJson(json: JSONObject): MediaCard? {
+            val mediaType = json.optString("mediaType")
+            if (mediaType.isBlank()) return null
+            val title = json.optString("title")
+            if (title.isBlank()) return null
+            return MediaCard(
+                mediaType = mediaType,
+                title = title,
+                subtitle = json.optString("subtitle"),
+                artworkUrl = json.optString("artworkUrl"),
+                streamOrDownloadUrl = json.optString("streamOrDownloadUrl"),
+                fileExtension = json.optString("fileExtension"),
+                versionName = json.optString("versionName"),
+                packageName = json.optString("packageName"),
+                isLiveStream = json.optBoolean("isLiveStream"),
+                payloadJson = json.optJSONObject("payloadJson") ?: JSONObject()
+            )
+        }
+
+        // A string array field of payloadJson (a recipe's ingredient rows).
+        fun jsonArray(json: JSONObject, field: String): List<JSONObject> {
+            val arr: JSONArray = json.optJSONArray(field) ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i) }
+        }
+
+        fun maxCards(): Int = MAX_CARDS_PER_MESSAGE
+    }
+}

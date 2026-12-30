@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only cacheDir/share is exposed: the staging area for "Share backup". -->
+<!-- What the FileProvider may hand to other apps as content:// URIs: the
+     "Share backup" staging area, the Safe Mode files, and — for the media
+     system's APK cards — the public Downloads folder the downloaded apks
+     land in, so Android's package installer can read them. -->
 <paths>
     <cache-path
         name="share"
@@ -10,4 +13,10 @@
     <files-path
         name="safe_camera"
         path="safe_camera/" />
+    <external-path
+        name="external_downloads"
+        path="Download/" />
+    <external-path
+        name="external_files"
+        path="." />
 </paths>

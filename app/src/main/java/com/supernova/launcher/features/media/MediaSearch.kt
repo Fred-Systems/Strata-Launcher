@@ -1,0 +1,744 @@
+package com.supernova.launcher.features.media
+
+import android.content.Context
+import org.json.JSONObject
+
+// The media system's front door: does this ask belong to it, and if so,
+// which fetcher resolves it and what card comes back. The chat calls
+// looksMedia() before the model (the same way LiveLookup does for prices
+// and news), then resolve() runs the fetchers and hands back one concise
+// line plus the card(s) to render under it — no model call, no invented
+// URLs, nothing that needs a key or an account.
+//
+// The categories mirror the tool set the assistant's prompt carries
+// (search_media, search_apk, search_wallpaper, system_action,
+// search_local_device, run_utility); each one lands on the fetchers below
+// or the on-device providers in MediaLocal.
+@Suppress(
+    "TooManyFunctions", "MagicNumber", "ReturnCount", "LongMethod",
+    "CyclomaticComplexMethod", "ComplexCondition", "LargeClass"
+)
+object MediaSearch {
+
+    data class MediaSearchResult(val answer: String, val cards: List<MediaCard>)
+
+    // -- Does this ask belong to the media system? --------------------------------
+
+    fun looksMedia(text: String): Boolean {
+        val t = text.lowercase()
+        return MEDIA_PHRASES.any { it in t } ||
+            MathProbe.isMath(t) ||
+            CURRENCY_VISIBLE.containsMatchIn(t)
+    }
+
+    private val MEDIA_PHRASES = listOf(
+        "podcast", "audiobook", "audiobook ", "radio station", "live radio",
+        "play music", "play a song", "play song", "some music", "music by",
+        "song called", "song name", "stream ", "watch ", "video of", "video about",
+        "movie ", "trailer for", "clip of", "epub", "e-book", "free book",
+        "download book", "read book", "book by", "novel by", ".apk", "apk ", "fdroid", "f-droid",
+        "open source app", "open-source app", "wallpaper", "background picture",
+        "set as background", " qr ", "qr code", "wifi qr",
+        "recipe for", "recipe of", "how to make ", "how do i make ", "ingredients for",
+        "weather in", "forecast for", "forecast in", "temperature in",
+        "flashlight", "torch", "do not disturb", "dnd ", "quiet mode",
+        "brightness", "quick toggles", "phone controls", "system settings",
+        "turn on the ", "turn off the ", "wifi settings", "wi-fi settings",
+        "bluetooth settings", "battery saver", "set a timer", "set timer",
+        "timer for", "set an alarm", "set alarm", "alarm for", "alarm at",
+        "wake me", "navigate to", "directions to", "open the app", "launch the app",
+        "my files", "find file", "find pdf", "search my phone", "my documents",
+        "downloaded files", "my contacts", "call ", "phone number of", "number of",
+        "message ", "text ", "what is the weather", "weather today", "weather now"
+    )
+
+    private val CURRENCY_VISIBLE = Regex(
+        "(?:convert\\s+)?[0-9][0-9.,]*\\s*[a-z]{3}\\s+(?:to|in|into)\\s+[a-z]{3}"
+    )
+
+    // Strip the politeness and the ask's own words down to what to search.
+    private fun stripLeads(text: String, vararg leads: String): String {
+        var out = text.trim()
+        for (lead in leads) {
+            val idx = out.lowercase().indexOf(lead)
+            if (idx >= 0) out = out.substring(idx + lead.length)
+        }
+        return out.trim().trim('?').trim().trim(',').trim()
+            .removeSuffix(".").trim()
+    }
+
+    // The search words of a media ask: the leading request ("play", "find
+    // me a", "can you get") and the category word at either end ("podcast",
+    // "song", "episode") come off, the name in between stays. Word-order
+    // proof, where a fixed list of phrase leads is not.
+    private val ASK_LEAD = Regex(
+        "(?i)^(please\\s+)?(can you\\s+)?(could you\\s+)?(i want (?:to )?)?" +
+            "(play|find|get|put on|stream|search for|look up|give me|show me|download|fetch)?\\s*" +
+            "(me\\s+)?(a|an|the|some)?\\s*"
+    )
+    private val TRAILING_FILLER = Regex(
+        "(?i)\\s+(please|now|for me|on spotify|on youtube)\\s*$"
+    )
+
+    private fun cleanMediaQuery(text: String, vararg categoryWords: String): String {
+        var out = TRAILING_FILLER.replace(text.trim(), "").trim()
+        out = ASK_LEAD.replace(out, "").trim()
+        val words = categoryWords.joinToString("|") { Regex.escape(it) }
+        if (words.isNotEmpty()) {
+            val cat = Regex("(?i)\\b($words)\\b")
+            out = cat.replace(out, " ").replace(Regex("\\s+"), " ").trim()
+        }
+        // Loose connectives left at the ends ("trailer for Dune", "a song by
+        // X"): they only pad a search, so they come off the edges.
+        val edge = Regex("(?i)^(by|for|of|the|a|an|with|in|on|about|called|named|titled)\\s+")
+        var prev = out
+        while (edge.containsMatchIn(prev)) prev = edge.replace(prev, "").trim()
+        out = prev
+        val edgeEnd = Regex("(?i)\\s+(by|for|of|with|in|on)$")
+        prev = out
+        while (edgeEnd.containsMatchIn(prev)) prev = edgeEnd.replace(prev, "").trim()
+        return prev.trim('?', ',', '.', ' ', '\'').trim()
+    }
+
+    // -- Resolve ---------------------------------------------------------------------
+
+    suspend fun resolve(context: Context, text: String): MediaSearchResult? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { resolveNow(context, text) }.getOrNull()
+        }
+
+    private fun resolveNow(context: Context, text: String): MediaSearchResult? {
+        val t = text.lowercase()
+        // Order matters: the specific categories first, the broad ones last.
+        qrResult(text, t)?.let { return it }
+        weatherResult(text, t)?.let { return it }
+        currencyMathResult(text)?.let { return it }
+        recipeResult(text, t)?.let { return it }
+        systemResult(context, text, t)?.let { return it }
+        localResult(context, text, t)?.let { return it }
+        podcastResult(text, t)?.let { return it }
+        audiobookResult(text, t)?.let { return it }
+        ebookResult(text, t)?.let { return it }
+        apkResult(text, t)?.let { return it }
+        wallpaperResult(text, t)?.let { return it }
+        radioResult(text, t)?.let { return it }
+        musicResult(text, t)?.let { return it }
+        videoResult(text, t)?.let { return it }
+        return null
+    }
+
+    // -- QR codes -----------------------------------------------------------------------
+
+    private fun qrResult(text: String, t: String): MediaSearchResult? {
+        if (!("qr" in t)) return null
+        val content = stripLeads(text, "make a qr code for ", "make a qr for ", "qr code for ",
+            "generate a qr code for ", "generate qr for ", "qr for ", "qr code ", "qr ")
+        if (content.isBlank()) {
+            return MediaSearchResult(
+                "What should the QR code hold? Give me a link, text or a Wi-Fi string.",
+                emptyList()
+            )
+        }
+        val payload = JSONObject().put("utility", MediaCard.UTIL_QR).put("text", content)
+        return MediaSearchResult(
+            "Here's the QR code for that — share it or save it.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_UTILITY,
+                    title = "QR code",
+                    subtitle = content.take(80),
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- Weather (a card, with the place the ask names) ------------------------------------
+
+    private fun weatherResult(text: String, t: String): MediaSearchResult? {
+        if (!("weather" in t || "forecast" in t || "temperature in" in t)) return null
+        val place = stripLeads(
+            text, "what is the weather in ", "what's the weather in ", "weather in ",
+            "weather for ", "forecast in ", "forecast for ", "temperature in ", "the weather in "
+        )
+        // No place named: leave it to the device-location lookup (LiveLookup).
+        if (place.isBlank()) return null
+        val reading = MediaFetchers.weather(place) ?: return null
+        val payload = JSONObject()
+            .put("utility", MediaCard.UTIL_WEATHER)
+            .put("place", reading.place)
+            .put("tempC", reading.tempC)
+            .put("highC", reading.highC)
+            .put("lowC", reading.lowC)
+            .put("precipProb", reading.precipProb)
+            .put("code", reading.code)
+            .put("windKmh", reading.windKmh)
+        return MediaSearchResult(
+            "Here's the weather for ${reading.place}.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_UTILITY,
+                    title = "Weather · ${reading.place}",
+                    subtitle = "Today",
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- Currency and math ------------------------------------------------------------------
+
+    private fun currencyMathResult(text: String): MediaSearchResult? {
+        val currency = MediaFetchers.currency(text)
+        if (currency != null) {
+            val payload = JSONObject()
+                .put("utility", MediaCard.UTIL_CURRENCY_MATH)
+                .put("kind", "currency")
+                .put("expression", "${MediaMath.format(currency.amount)} ${currency.from} to ${currency.to}")
+                .put("result", MediaMath.format(currency.converted))
+                .put("unit", currency.to)
+                .put("rate", MediaMath.format(currency.rate))
+            return MediaSearchResult(
+                "${MediaMath.format(currency.amount)} ${currency.from} is " +
+                    "${MediaMath.format(currency.converted)} ${currency.to}.",
+                listOf(
+                    MediaCard(
+                        mediaType = MediaCard.TYPE_UTILITY,
+                        title = "Currency",
+                        subtitle = "${currency.from} → ${currency.to}",
+                        payloadJson = payload
+                    )
+                )
+            )
+        }
+        val solved = MediaMath.solve(text) ?: return null
+        val payload = JSONObject()
+            .put("utility", MediaCard.UTIL_CURRENCY_MATH)
+            .put("kind", "math")
+            .put("expression", solved.expression)
+            .put("result", solved.display)
+            .put("unit", "")
+        return MediaSearchResult(
+            "${solved.expression} = ${solved.display}.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_UTILITY,
+                    title = "Math",
+                    subtitle = solved.expression,
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- Recipes ------------------------------------------------------------------------------
+
+    private fun recipeResult(text: String, t: String): MediaSearchResult? {
+        if (!("recipe" in t || "ingredients for" in t || "how to make" in t || "how do i make" in t)) {
+            return null
+        }
+        val dish = cleanMediaQuery(
+            text.replace(Regex("(?i)^how (do i |can i |would i )?(make|cook|bake)\\s+"), "")
+                .replace(Regex("(?i)^ingredients for\\s+"), ""),
+            "recipe", "recipes", "ingredients", "for", "of"
+        ).trim()
+        if (dish.isBlank()) return null
+        val hit = MediaFetchers.searchRecipe(dish) ?: return null
+        val ingredients = org.json.JSONArray()
+        hit.ingredients.forEach { (name, measure) ->
+            ingredients.put(JSONObject().put("name", name).put("measure", measure))
+        }
+        val payload = JSONObject()
+            .put("utility", MediaCard.UTIL_RECIPE)
+            .put("name", hit.name)
+            .put("thumbnail", hit.thumbnail)
+            .put("instructions", hit.instructions)
+            .put("ingredients", ingredients)
+            .put("youtubeUrl", hit.youtubeUrl)
+            .put("sourceUrl", hit.sourceUrl)
+        return MediaSearchResult(
+            "Here's how to make ${hit.name}.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_UTILITY,
+                    title = hit.name,
+                    subtitle = "Recipe · ${hit.ingredients.size} ingredients",
+                    artworkUrl = hit.thumbnail,
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- System controls ------------------------------------------------------------------------
+
+    private fun systemResult(context: Context, text: String, t: String): MediaSearchResult? {
+        // Explicit toggles run at once; the panel is for "show me the controls".
+        val torchOn = Regex("\\b(turn on|switch on|enable|light)\\b.*\\b(flashlight|torch)|" +
+            "\\b(flashlight|torch)\\b.*\\bon\\b").containsMatchIn(t)
+        val torchOff = Regex("\\b(turn off|disable|put away)\\b.*\\b(flashlight|torch)|" +
+            "\\b(flashlight|torch)\\b.*\\boff\\b").containsMatchIn(t)
+        if (torchOn || torchOff) {
+            if (!MediaLocal.torchAvailable(context)) {
+                return MediaSearchResult("This phone has no flashlight I can reach.", emptyList())
+            }
+            val ok = MediaLocal.setTorch(context, torchOn)
+            return MediaSearchResult(
+                if (ok)(if (torchOn) "Flashlight is on." else "Flashlight is off.")
+                else "The flashlight is busy in another app right now.",
+                emptyList()
+            )
+        }
+        val dndOn = Regex("\\b(enable|turn on|start|activate)\\b.*\\b(do not disturb|dnd|quiet)|" +
+            "\\b(do not disturb|dnd|quiet mode)\\b.*\\bon\\b").containsMatchIn(t)
+        val dndOff = Regex("\\b(disable|turn off|stop|end)\\b.*\\b(do not disturb|dnd|quiet)|" +
+            "\\b(do not disturb|dnd|quiet mode)\\b.*\\boff\\b").containsMatchIn(t)
+        if (dndOn || dndOff) {
+            if (!MediaLocal.canChangeDnd(context)) {
+                return MediaSearchResult(
+                    "I need the Do-not-disturb access for Strata to change that — open it from the controls card.",
+                    listOf(MediaLocal.togglesCard(context))
+                )
+            }
+            val ok = MediaLocal.setDnd(context, dndOn)
+            return MediaSearchResult(
+                if (ok) (if (dndOn) "Do not disturb is on." else "Do not disturb is off.")
+                else "I couldn't change the sound policy.",
+                emptyList()
+            )
+        }
+        // The clock's timer and alarm: parse the time, open the system screen.
+        parseTimerSeconds(t)?.let { seconds ->
+            val ok = MediaLocal.openTimer(context, seconds)
+            return MediaSearchResult(
+                if (ok) "Opening the timer — confirm it in the clock app."
+                else "I couldn't open the timer.",
+                emptyList()
+            )
+        }
+        parseAlarmTime(t)?.let { (hour, minute) ->
+            val ok = MediaLocal.openAlarm(context, hour, minute)
+            return MediaSearchResult(
+                if (ok) "Opening the alarm — confirm it in the clock app."
+                else "I couldn't open the alarm.",
+                emptyList()
+            )
+        }
+        // Settings deep links.
+        settingsDeepLink(t)?.let { (label, action) ->
+            val intent = MediaLocal.settingsIntent(action)
+            return if (intent != null && runCatching {
+                    context.startActivity(intent); true
+                }.getOrDefault(false)) {
+                MediaSearchResult("Opening $label settings.", emptyList())
+            } else {
+                MediaSearchResult("I couldn't open $label settings on this phone.", emptyList())
+            }
+        }
+        // "Open/launch <app>".
+        val openApp = Regex("\\b(open|launch|start)\\b.{0,20}\\b(app)?\\b").containsMatchIn(t) &&
+            ("open " in t || "launch " in t) &&
+            !("open source" in t || "open the file" in t)
+        if (openApp) {
+            val name = stripLeads(text, "open the app ", "open app ", "launch the app ", "launch app ",
+                "open ", "launch ", "start ")
+            val pkg = MediaLocal.findApp(context, name)
+            if (pkg != null && MediaLocal.openApp(context, pkg)) {
+                return MediaSearchResult("Opening $name.", emptyList())
+            }
+            // Not clearly an app launch: fall through to the controls card.
+        }
+        // Navigate somewhere.
+        val nav = Regex("\\b(navigate|directions|drive|take me)\\b.{0,10}\\b(to)?\\b").containsMatchIn(t)
+        if (nav && ("navigate to" in t || "directions to" in t || "take me to" in t)) {
+            val place = stripLeads(text, "navigate to ", "directions to ", "take me to ", "navigate ")
+            if (place.isNotBlank() && MediaLocal.navigate(context, place)) {
+                return MediaSearchResult("Opening maps for $place.", emptyList())
+            }
+        }
+        // The panel itself.
+        if ("quick toggles" in t || "phone controls" in t || "system settings" in t ||
+            "show me the controls" in t || "toggles" in t
+        ) {
+            return MediaSearchResult(
+                "Here are the phone controls.",
+                listOf(MediaLocal.togglesCard(context))
+            )
+        }
+        return null
+    }
+
+    private fun settingsDeepLink(t: String): Pair<String, String>? = when {
+        "wifi" in t || "wi-fi" in t -> "Wi-Fi" to android.provider.Settings.ACTION_WIFI_SETTINGS
+        "bluetooth" in t -> "Bluetooth" to android.provider.Settings.ACTION_BLUETOOTH_SETTINGS
+        "battery saver" in t || "power saver" in t ->
+            "Battery saver" to "android.settings.BATTERY_SAVER_SETTINGS"
+        "airplane" in t || "aeroplane" in t ->
+            "Airplane" to android.provider.Settings.ACTION_AIRPLANE_MODE_SETTINGS
+        "mobile data" in t || "cellular" in t ->
+            "Mobile data" to android.provider.Settings.ACTION_DATA_ROAMING_SETTINGS
+        " hotspot" in t || "tethering" in t ->
+            "Hotspot" to android.provider.Settings.ACTION_WIRELESS_SETTINGS
+        else -> null
+    }
+
+    // "timer for 10 minutes", "30 second timer", "timer 5 min".
+    private fun parseTimerSeconds(t: String): Long? {
+        if (!("timer" in t)) return null
+        val match = Regex("(\\d+)\\s*(second|sec|minute|min|hour|hr)").find(t) ?: return null
+        val amount = match.groupValues[1].toLongOrNull() ?: return null
+        return when (match.groupValues[2]) {
+            "second", "sec" -> amount
+            "minute", "min" -> amount * 60
+            else -> amount * 3600
+        }
+    }
+
+    // "alarm for 7:30", "alarm at 7am", "wake me at 6:45".
+    private fun parseAlarmTime(t: String): Pair<Int, Int>? {
+        if (!("alarm" in t || "wake me" in t)) return null
+        val match = Regex("(\\d{1,2})\\s*[:.h]?\\s*(\\d{2})?\\s*(am|pm)?").find(
+            t.substringAfterLast(" for ").substringAfterLast(" at ").substringAfterLast("wake me at ")
+                .ifBlank { t }
+        ) ?: return null
+        var hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: 0
+        when (match.groupValues[3]) {
+            "pm" -> if (hour < 12) hour += 12
+            "am" -> if (hour == 12) hour = 0
+        }
+        if (hour !in 0..23 || minute !in 0..59) return null
+        return hour to minute
+    }
+
+    // -- Local files and contacts ----------------------------------------------------------------
+
+    private fun localResult(context: Context, text: String, t: String): MediaSearchResult? {
+        // Contacts: only the specific asks, never a stray "number of" or a
+        // "call me back".
+        val wantsContacts = ("call " in t || "phone number of" in t || "phone number for" in t ||
+            "message " in t || "text " in t || "my contacts" in t || "find contact" in t) &&
+            !("call " in t && ("back" in t || "me" == stripLeads(text, "call ").lowercase()))
+        val wantsFiles = ("my files" in t || "find file" in t || "find pdf" in t ||
+            "search my phone" in t || "my documents" in t || "downloaded files" in t ||
+            "find a file" in t || "find the file" in t || "my downloads" in t)
+        if (!wantsContacts && !wantsFiles) return null
+        if (wantsContacts) {
+            val name = stripLeads(text, "call ", "phone number of ", "phone number for ",
+                "message ", "text ", "find contact ", "contact ", "my contacts ")
+            // "call me back", "text me later": not a contact ask — leave it
+            // to the model rather than searching for a person named "me".
+            if (name.isBlank() || name.lowercase() in CONTACT_FILLER || name.length < 2) {
+                return null
+            }
+            if (!MediaLocal.hasContactsPermission(context)) {
+                val payload = JSONObject()
+                    .put("finder", MediaCard.FINDER_CONTACTS)
+                    .put("needsPermission", true)
+                    .put("query", name)
+                return MediaSearchResult(
+                    "I need the Contacts permission to search them — tap Allow on the next prompt.",
+                    listOf(
+                        MediaCard(
+                            mediaType = MediaCard.TYPE_LOCAL_FINDER,
+                            title = "Contacts",
+                            subtitle = name,
+                            payloadJson = payload
+                        )
+                    )
+                )
+            }
+            val hits = MediaLocal.searchContacts(context, name)
+            // Nothing matched: this may never have been a contact ask ("the
+            // number of people..."), so hand it back to the model rather
+            // than answering for a search that was not asked for.
+            if (hits.isEmpty()) return null
+            return finderCard("Contacts", name, hits,
+                "Here ${if (hits.size == 1) "is" else "are"} ${hits.size} " +
+                    "match${if (hits.size == 1) "" else "es"}.")
+        }
+        val broad = ("my files" in t || "my documents" in t || "downloaded files" in t ||
+            "my downloads" in t)
+        val query = stripLeads(text, "find file ", "find pdf ", "find a file ", "find the file ",
+            "search my phone for ", "search my files for ", "my documents ", "my files ",
+            "downloaded files ", "my downloads ", "find ")
+        val hits = MediaLocal.searchFiles(context, query.ifBlank { "pdf" })
+        if (hits.isEmpty()) {
+            // A named search that found nothing is worth saying; a stray
+            // trigger is not — let the model take those.
+            if (!broad && query.isBlank()) return null
+            return MediaSearchResult(
+                "No file matching \"${query.ifBlank { "that" }}\" that Strata is allowed to see. " +
+                    "Files apps downloaded show up once their folder is granted.",
+                emptyList()
+            )
+        }
+        return finderCard("Files", query, hits,
+            "Here ${if (hits.size == 1) "is" else "are"} ${hits.size} " +
+                "match${if (hits.size == 1) "" else "es"}.")
+    }
+
+    // Words that turn a "call/text/message X" into something that is not a
+    // person: the ask falls back to the model instead of a contact search.
+    private val CONTACT_FILLER = setOf(
+        "me", "you", "back", "later", "it", "up", "again", "now", "there", "here",
+        "a message", "an sms", "my phone", "voicemail"
+    )
+
+    private fun finderCard(
+        title: String,
+        query: String,
+        hits: List<MediaLocal.LocalEntry>,
+        answer: String
+    ): MediaSearchResult {
+        val entries = org.json.JSONArray()
+        hits.forEach { entry ->
+            entries.put(
+                JSONObject()
+                    .put("name", entry.name)
+                    .put("detail", entry.detail)
+                    .put("uri", entry.uri)
+                    .put("phone", entry.phone)
+                    .put("kind", entry.kind)
+            )
+        }
+        val payload = JSONObject()
+            .put("finder", if (title == "Contacts") MediaCard.FINDER_CONTACTS else MediaCard.FINDER_FILES)
+            .put("query", query)
+            .put("entries", entries)
+        return MediaSearchResult(
+            answer,
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_LOCAL_FINDER,
+                    title = title,
+                    subtitle = query,
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- Podcasts ----------------------------------------------------------------------------------
+
+    private fun podcastResult(text: String, t: String): MediaSearchResult? {
+        if (!("podcast" in t)) return null
+        // "episode 142", "the episode about X": the episode ask rides along.
+        var episodeQuery: String? = null
+        val epMatch = Regex("\\bepisode\\s+(?:number\\s+)?([0-9]+|about\\s+[a-z0-9' -]+|latest)",
+            RegexOption.IGNORE_CASE).find(text)
+        if (epMatch != null) {
+            episodeQuery = epMatch.groupValues[1].trim()
+        }
+        val query = cleanMediaQuery(text, "podcast", "podcasts", "show", "episode", "episodes")
+        if (query.isBlank()) return null
+        val show = MediaFetchers.searchPodcastShow(query) ?: return null
+        val episodes = MediaFetchers.podcastEpisodes(show.feedUrl)
+        val episode = MediaFetchers.pickEpisode(episodes, episodeQuery)
+            ?: return MediaSearchResult(
+                "I found the show \"${show.name}\" but it has no downloadable episodes right now.",
+                emptyList()
+            )
+        return MediaSearchResult(
+            "Here's ${episode.title} from ${show.name}.",
+            listOf(MediaFetchers.podcastCard(show, episode))
+        )
+    }
+
+    // -- Audiobooks ----------------------------------------------------------------------------------
+
+    private fun audiobookResult(text: String, t: String): MediaSearchResult? {
+        if (!("audiobook" in t || "audio book" in t)) return null
+        val query = cleanMediaQuery(text, "audiobook", "audiobooks", "audio book", "audio books")
+        if (query.isBlank()) return null
+        val hit = MediaFetchers.searchAudiobook(query) ?: return null
+        val payload = JSONObject()
+            .put("book", hit.title)
+            .put("author", hit.author)
+            .put("chapters", hit.chapters)
+        return MediaSearchResult(
+            "Here's \"${hit.title}\" by ${hit.author} — ${hit.chapters} chapters, starting with the first.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_AUDIO,
+                    title = hit.title,
+                    subtitle = "${hit.author} · Audiobook · ${hit.chapters} chapters",
+                    artworkUrl = hit.artworkUrl,
+                    streamOrDownloadUrl = hit.streamUrl,
+                    fileExtension = "mp3",
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- Ebooks ----------------------------------------------------------------------------------------
+
+    private fun ebookResult(text: String, t: String): MediaSearchResult? {
+        if (!("epub" in t || "e-book" in t || "free book" in t || "download book" in t ||
+                "book by" in t || "read book" in t
+            )
+        ) return null
+        val query = cleanMediaQuery(text, "ebook", "ebooks", "epub", "book", "books", "novel")
+        if (query.isBlank()) return null
+        val hit = MediaFetchers.searchEbook(query) ?: return null
+        return MediaSearchResult(
+            "\"${hit.title}\" by ${hit.author} is free — download the EPUB below.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_EBOOK,
+                    title = hit.title,
+                    subtitle = hit.author,
+                    artworkUrl = hit.coverUrl,
+                    streamOrDownloadUrl = hit.downloadUrl,
+                    fileExtension = "epub",
+                    payloadJson = JSONObject().put("author", hit.author)
+                )
+            )
+        )
+    }
+
+    // -- APKs -------------------------------------------------------------------------------------------
+
+    private fun apkResult(text: String, t: String): MediaSearchResult? {
+        if (!(".apk" in t || " apk" in t || "apk " in t || "fdroid" in t || "f-droid" in t ||
+                "open source app" in t || "open-source app" in t
+            )
+        ) return null
+        val query = cleanMediaQuery(text, "apk", "apks", "app", "apps", "fdroid", "f-droid")
+        if (query.isBlank()) return null
+        val hit = MediaFetchers.searchApk(query) ?: return null
+        val payload = JSONObject()
+            .put("source", hit.source)
+            .put("versionName", hit.versionName)
+        val versionPart = if (hit.versionName.isBlank()) "" else " · v${hit.versionName}"
+        return MediaSearchResult(
+            "Found ${hit.title} on ${hit.source} — download it, or install it straight away.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_APK,
+                    title = hit.title,
+                    subtitle = "${hit.source}$versionPart · open source",
+                    artworkUrl = hit.iconUrl,
+                    streamOrDownloadUrl = hit.downloadUrl,
+                    fileExtension = "apk",
+                    versionName = hit.versionName,
+                    packageName = hit.packageName,
+                    payloadJson = payload
+                )
+            )
+        )
+    }
+
+    // -- Wallpapers -----------------------------------------------------------------------------------------
+
+    private fun wallpaperResult(text: String, t: String): MediaSearchResult? {
+        if (!("wallpaper" in t || "background picture" in t || "set as background" in t)) return null
+        val source = if ("nasa" in t || "apod" in t || "astronomy" in t || "space picture" in t) {
+            "nasa_apod"
+        } else {
+            null
+        }
+        val query = cleanMediaQuery(text, "wallpaper", "wallpapers", "background", "picture", "photo")
+        val searchQuery = if (source == "nasa_apod") "astronomy" else query.ifBlank { "nature" }
+        val hit = MediaFetchers.searchWallpaper(searchQuery, source) ?: return null
+        return MediaSearchResult(
+            "Here's a ${hit.source} picture — set it as your wallpaper or keep it.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_WALLPAPER,
+                    title = hit.title,
+                    subtitle = hit.source,
+                    artworkUrl = hit.imageUrl,
+                    streamOrDownloadUrl = hit.imageUrl,
+                    fileExtension = "jpg",
+                    payloadJson = JSONObject().put("credit", hit.credit)
+                )
+            )
+        )
+    }
+
+    // -- Radio ---------------------------------------------------------------------------------------------
+
+    private fun radioResult(text: String, t: String): MediaSearchResult? {
+        if (!("radio" in t || "station" in t)) return null
+        val query = cleanMediaQuery(text, "radio", "station", "stations", "live", "fm", "am")
+        if (query.isBlank()) return null
+        val stations = MediaFetchers.searchRadio(query)
+        val station = stations.firstOrNull() ?: return null
+        return MediaSearchResult(
+            "Live from ${station.name}.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_AUDIO,
+                    title = station.name,
+                    subtitle = "Live radio",
+                    artworkUrl = station.favicon,
+                    streamOrDownloadUrl = station.streamUrl,
+                    isLiveStream = true,
+                    payloadJson = JSONObject().put("radio", true)
+                )
+            )
+        )
+    }
+
+    // -- Music ---------------------------------------------------------------------------------------------
+
+    private fun musicResult(text: String, t: String): MediaSearchResult? {
+        val playMusic = Regex("\\b(play|stream)\\b.{0,30}\\b(music|song|track|by)\\b").containsMatchIn(t) ||
+            "some music" in t || "music by" in t || "song called" in t || "song name" in t
+        if (!playMusic) return null
+        val query = cleanMediaQuery(text, "song", "songs", "track", "tracks", "music", "tune")
+        if (query.isBlank()) return null
+        val hit = MediaFetchers.searchMusic(query) ?: return null
+        return MediaSearchResult(
+            "Playing ${hit.title}${hit.artist.ifBlank { "" }}.",
+            listOf(
+                MediaCard(
+                    mediaType = MediaCard.TYPE_AUDIO,
+                    title = hit.title,
+                    subtitle = hit.artist.ifBlank { "Music" },
+                    artworkUrl = hit.artworkUrl,
+                    streamOrDownloadUrl = hit.streamUrl,
+                    fileExtension = "mp3",
+                    payloadJson = JSONObject().put("artist", hit.artist)
+                )
+            )
+        )
+    }
+
+    // -- Videos --------------------------------------------------------------------------------------------
+
+    private fun videoResult(text: String, t: String): MediaSearchResult? {
+        if (!("watch " in t || "video" in t || "movie " in t || "trailer" in t || "clip" in t)) {
+            return null
+        }
+        val query = cleanMediaQuery(text, "video", "videos", "movie", "movies", "trailer", "clip", "clips")
+        if (query.isBlank()) return null
+        val hit = MediaFetchers.searchVideo(query) ?: return null
+        return MediaSearchResult(
+            "Here's a video — play it here, or watch it full screen.",
+            listOf(hit)
+        )
+    }
+}
+
+// A math ask that isn't currency: "what is 12*8", "calculate (3+4)^2",
+// or a bare expression. Kept apart so looksMedia stays a cheap check.
+@Suppress("ReturnCount", "MagicNumber")
+private object MathProbe {
+    fun isMath(t: String): Boolean {
+        if (!Regex("[0-9]").containsMatchIn(t)) return false
+        val hasOperator = Regex("[+\\-*/^%]|\\b(plus|minus|times|multiplied by|divided by|plus|minus)\\b")
+            .containsMatchIn(t)
+        if (!hasOperator) return false
+        val explicit = Regex("\\b(what is|what's|calculate|compute|evaluat|how much is)\\b")
+            .containsMatchIn(t)
+        if (explicit) return true
+        // A bare expression: digits and operators, a couple of words at most.
+        val words = t.split(Regex("\\W+")).filter { it.isNotBlank() }
+        return words.size <= 4 &&
+            MediaMath.evalArithmetic(t.replace("plus", "+").replace("minus", "-")
+                .replace("times", "*").replace("divided by", "/")) != null
+    }
+}

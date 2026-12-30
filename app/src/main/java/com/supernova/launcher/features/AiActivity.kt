@@ -1,6 +1,7 @@
 package com.supernova.launcher.features
 
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -14,6 +15,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
@@ -31,6 +33,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import com.supernova.launcher.features.media.ApkDownloadHelper
+import com.supernova.launcher.features.media.MediaCard
+import com.supernova.launcher.features.media.MediaLocal
+import com.supernova.launcher.features.media.MediaSearch
+import com.supernova.launcher.features.media.MediaWaveView
 import org.json.JSONObject
 import com.supernova.launcher.R
 import com.supernova.launcher.SupernovaAccessibilityService
@@ -121,6 +133,30 @@ class AiActivity : AppCompatActivity() {
     // always ready before any callback can fire.
     private lateinit var projectionLauncher: androidx.activity.result.ActivityResultLauncher<Intent>
 
+    // -- Media cards ----------------------------------------------------------------
+    // One ExoPlayer for the whole chat, so only one media card ever plays at
+    // a time (starting one pauses the last). The player outlives the card
+    // views — a rebuild rebinds to it via mediaActiveUrl. The APK helper
+    // watches the downloads the Install action started.
+    private var exoPlayer: ExoPlayer? = null
+    private var mediaActiveUrl: String? = null
+    private var apkDownloadHelper: ApkDownloadHelper? = null
+    // The views of the audio card that is playing right now, so the position
+    // poller has somewhere to write; null when nothing of this chat plays.
+    private var activeAudioUi: AudioCardUi? = null
+    private val mediaPoller = android.os.Handler(android.os.Looper.getMainLooper())
+    private var mediaPollTick: Runnable? = null
+
+    private class AudioCardUi(
+        val playButton: TextView,
+        val wave: MediaWaveView,
+        val seek: android.widget.SeekBar?,
+        val positionLabel: TextView?
+    )
+    private val contactsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* the card's own retry button re-runs the search */ }
+
     // adjustResize keeps the composer (and the newest messages) right
     // above the keyboard; adjustPan is the older behaviour, kept as the
     // AI-settings opt-out. The flag is inverted (pan = on) so the absent
@@ -141,6 +177,9 @@ class AiActivity : AppCompatActivity() {
         // the chat back to panning instead.
         applyComposerKeyboardMode()
         AgentActivityLog.attach(applicationContext)
+        // The media cards' APK installs watch their own downloads; the
+        // receiver lives and dies with this screen.
+        apkDownloadHelper = ApkDownloadHelper(this).also { it.register() }
         projectionLauncher = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
@@ -363,6 +402,13 @@ class AiActivity : AppCompatActivity() {
         AgentOverlay.hide()
         AgentStopButton.hide()
         if (recorder.isRecording) recorder.stopAndSave(this)
+        // The chat's media player and its download watcher go with it.
+        mediaPollTick?.let { mediaPoller.removeCallbacks(it) }
+        mediaPollTick = null
+        exoPlayer?.release()
+        exoPlayer = null
+        apkDownloadHelper?.unregister()
+        apkDownloadHelper = null
         super.onDestroy()
     }
 
@@ -933,6 +979,11 @@ class AiActivity : AppCompatActivity() {
                 addFormattedMessage(content, stripAvatarMarker(msg.text), widthFraction = 0.78f, onLongPress = hold)
                 avatarConfigs.forEach { config -> addAvatarCard(content, config) }
                 chartConfigsFromText(msg.text).forEach { chart -> addChartCard(content, chart) }
+                // The media system's cards under their reply: a playable
+                // audio/video card, an APK with its two actions, a wallpaper,
+                // the phone's controls, local files and contacts, or a
+                // utility (weather, recipe, currency/math, QR).
+                mediaCardsFromText(msg.text).forEach { card -> addMediaCard(content, card) }
                 val timeRow = NovaUi.row(this)
                 timeRow.addView(NovaUi.body(this, timeLabel(msg.ts), 10f).apply {
                     setPadding(NovaUi.dp(this@AiActivity, 4), NovaUi.dp(this@AiActivity, 2), 0, 0)
@@ -2077,42 +2128,58 @@ class AiActivity : AppCompatActivity() {
             if (looksLikeTask(text)) InputMode.AGENT else InputMode.CHAT
         } else inputMode
         if (mode == InputMode.AGENT) { runAgent(text); return }
+        // Media asks (a podcast to play, a song, radio, an audiobook, an
+        // ebook, a video, an open-source app, a wallpaper, the phone's own
+        // controls, local files and contacts, weather, a recipe, currency
+        // and math, a QR code) are resolved by the media system itself —
+        // real URLs fetched from the free services, no model call, no
+        // invented links. The bubble goes in first, as for a live lookup.
+        if (MediaSearch.looksMedia(text)) {
+            sendMediaAsk(text)
+            return
+        }
         // Live questions (a stock/crypto price, the news) are answered from
         // the fetched numbers themselves, chart included — no model call.
-        // The user's bubble goes in FIRST, before the lookup, so the
-        // question is on screen while the answer is fetched.
         if (LiveLookup.looksLive(text)) {
-            setThinking(true)
-            if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
-            appendUser(text)
-            refreshMessages()
-            setResponding(true)
-            chatJob = lifecycleScope.launch(Dispatchers.IO) {
-                AgentActivityLog.beginChat(applicationContext, text)
-                val live = LiveLookup.lookup(applicationContext, text)
-                withContext(Dispatchers.Main) {
-                    setThinking(false)
-                    setResponding(false)
-                    if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
-                    if (live != null) {
-                        AgentActivityLog.finishChat(live.answer)
-                        val stored = live.chart?.let { chart ->
-                            live.answer + "\nCHART_JSON: " + chart.toJson().toString()
-                        } ?: live.answer
-                        appendAssistant(stored)
-                        refreshMessages()
-                        avatarResponded(live.answer)
-                        maybeAutoSpeak(live.answer)
-                    } else {
-                        AgentActivityLog.finishChat("I could not answer that. Live lookup failed.")
-                        // Already stored above: send without storing twice.
-                        sendChatNormal(text, userStored = true)
-                    }
-                }
-            }
+            sendLiveLookup(text)
             return
         }
         sendChatNormal(text)
+    }
+
+    // A live lookup: the user's bubble goes in FIRST, before the fetch, so
+    // the question is on screen while the answer is; the numbers (and the
+    // chart) land under it. A lookup that fails falls through to the normal
+    // chat, the question already shown.
+    private fun sendLiveLookup(text: String) {
+        setThinking(true)
+        if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
+        appendUser(text)
+        refreshMessages()
+        setResponding(true)
+        chatJob = lifecycleScope.launch(Dispatchers.IO) {
+            AgentActivityLog.beginChat(applicationContext, text)
+            val live = LiveLookup.lookup(applicationContext, text)
+            withContext(Dispatchers.Main) {
+                setThinking(false)
+                setResponding(false)
+                if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+                if (live != null) {
+                    AgentActivityLog.finishChat(live.answer)
+                    val stored = live.chart?.let { chart ->
+                        live.answer + "\nCHART_JSON: " + chart.toJson().toString()
+                    } ?: live.answer
+                    appendAssistant(stored)
+                    refreshMessages()
+                    avatarResponded(live.answer)
+                    maybeAutoSpeak(live.answer)
+                } else {
+                    AgentActivityLog.finishChat("I could not answer that. Live lookup failed.")
+                    // Already stored above: send without storing twice.
+                    sendChatNormal(text, userStored = true)
+                }
+            }
+        }
     }
 
     // While a reply is being generated the Send button becomes a Stop: it
@@ -2128,6 +2195,42 @@ class AiActivity : AppCompatActivity() {
         setResponding(false)
         setThinking(false)
         if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+    }
+
+    // A media ask, resolved by the media system: the bubble goes in first,
+    // the fetchers run off the main thread, and the answer lands with its
+    // cards under it (or on its own, when the action already ran — the
+    // torch is on; there is nothing to show). An ask the system could not
+    // resolve falls through to the normal chat, the question already shown.
+    private fun sendMediaAsk(text: String) {
+        setThinking(true)
+        if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
+        appendUser(text)
+        refreshMessages()
+        setResponding(true)
+        chatJob = lifecycleScope.launch(Dispatchers.IO) {
+            AgentActivityLog.beginChat(applicationContext, text)
+            val media = MediaSearch.resolve(applicationContext, text)
+            withContext(Dispatchers.Main) {
+                setThinking(false)
+                setResponding(false)
+                if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+                if (media != null && media.answer.isNotBlank()) {
+                    AgentActivityLog.finishChat(media.answer)
+                    val stored = media.cards.joinToString("") {
+                        "\nMEDIA_CARD_JSON: " + it.toJson().toString()
+                    }
+                    appendAssistant(media.answer + stored)
+                    refreshMessages()
+                    avatarResponded(media.answer)
+                    maybeAutoSpeak(media.answer)
+                } else {
+                    AgentActivityLog.finishChat("I could not find that. Falling back to a normal answer.")
+                    // Already stored above: send without storing twice.
+                    sendChatNormal(text, userStored = true)
+                }
+            }
+        }
     }
 
     // userStored: the live-question path already put the user's bubble in
@@ -3003,11 +3106,15 @@ class AiActivity : AppCompatActivity() {
             .take(MAX_AVATAR_CARDS)
             .toList()
 
-    // The reply as it should read: the AVATAR_JSON/CHART_JSON lines are
-    // machinery, not prose, so they come out (their cards show instead).
+    // The reply as it should read: the AVATAR_JSON/CHART_JSON/MEDIA_CARD_JSON
+    // lines are machinery, not prose, so they come out (their cards show
+    // instead).
     private fun stripAvatarMarker(text: String): String =
         text.lineSequence()
-            .filter { !it.contains(AVATAR_JSON_MARKER) && !it.startsWith(CHART_JSON_MARKER) }
+            .filter {
+                !it.contains(AVATAR_JSON_MARKER) && !it.startsWith(CHART_JSON_MARKER) &&
+                    !it.startsWith(MEDIA_CARD_JSON_MARKER)
+            }
             .joinToString("\n")
             .trim()
 
@@ -3016,6 +3123,16 @@ class AiActivity : AppCompatActivity() {
             .mapNotNull { match ->
                 runCatching { LiveLookup.ChartData.fromJson(JSONObject(match.groupValues[1])) }.getOrNull()
             }
+            .toList()
+
+    // The media cards carried in an assistant reply (its MEDIA_CARD_JSON
+    // lines, one per card), capped so a reply cannot flood the column.
+    private fun mediaCardsFromText(text: String): List<MediaCard> =
+        MEDIA_CARD_JSON_REGEX.findAll(text)
+            .mapNotNull { match ->
+                runCatching { MediaCard.fromJson(JSONObject(match.groupValues[1])) }.getOrNull()
+            }
+            .take(MediaCard.maxCards())
             .toList()
 
     // A live price chart under its reply: drag across it to inspect any day.
@@ -3038,6 +3155,948 @@ class AiActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 150)
         ))
         content.addView(card)
+    }
+
+    // -- Media cards ----------------------------------------------------------------
+
+    // The dispatcher: each mediaType has its own card; anything unknown still
+    // shows (its title, subtitle, and link when it has one) rather than
+    // swallowing the reply whole.
+    private fun addMediaCard(content: LinearLayout, card: MediaCard) {
+        when (card.mediaType) {
+            MediaCard.TYPE_AUDIO -> addAudioCard(content, card)
+            MediaCard.TYPE_VIDEO -> addVideoCard(content, card)
+            MediaCard.TYPE_APK -> addApkCard(content, card)
+            MediaCard.TYPE_EBOOK -> addDownloadOnlyCard(
+                content, card, "Download EPUB", Environment.DIRECTORY_DOWNLOADS
+            )
+            MediaCard.TYPE_WALLPAPER -> addWallpaperCard(content, card)
+            MediaCard.TYPE_SYSTEM_CONTROL -> addSystemControlCard(content, card)
+            MediaCard.TYPE_LOCAL_FINDER -> addLocalFinderCard(content, card)
+            MediaCard.TYPE_UTILITY -> addUtilityCard(content, card)
+            else -> addGenericMediaCard(content, card)
+        }
+    }
+
+    // The shell every card starts from: a rounded column with the
+    // artwork-and-title header on top (artwork optional).
+    @Suppress("NestedBlockDepth", "MagicNumber")
+    private fun mediaCardShell(card: MediaCard, artworkPx: Int): LinearLayout {
+        val cardView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            NovaUi.cardBackground(this@AiActivity, this)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+            setPadding(
+                NovaUi.dp(this@AiActivity, 10), NovaUi.dp(this@AiActivity, 8),
+                NovaUi.dp(this@AiActivity, 10), NovaUi.dp(this@AiActivity, 8)
+            )
+        }
+        if (card.title.isNotBlank() || card.subtitle.isNotBlank()) {
+            val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            if (card.artworkUrl.isNotBlank() && artworkPx > 0) {
+                val art = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundResource(R.drawable.bg_nova_chip)
+                    layoutParams = LinearLayout.LayoutParams(
+                        NovaUi.dp(this@AiActivity, artworkPx), NovaUi.dp(this@AiActivity, artworkPx)
+                    ).apply { rightMargin = NovaUi.dp(this@AiActivity, 8) }
+                }
+                loadMediaArtwork(card.artworkUrl, art)
+                header.addView(art)
+            }
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            if (card.title.isNotBlank()) {
+                texts.addView(NovaUi.body(this, card.title, 13.5f, NovaUi.primaryText(this)))
+            }
+            if (card.subtitle.isNotBlank()) {
+                texts.addView(NovaUi.body(this, card.subtitle, 12f, NovaUi.secondaryText(this)))
+            }
+            header.addView(
+                texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            cardView.addView(header)
+        }
+        return cardView
+    }
+
+    // A card's artwork through the chat's own picture cache and fetch (the
+    // same files and retries the embedded pictures use), downsampled; a
+    // picture that will not load leaves the chip background, nothing more.
+    private fun loadMediaArtwork(url: String, target: ImageView) {
+        val file = chatImageFile(url)
+        if (file.exists() && file.length() > 0) {
+            val cached = runCatching { decodeSampled(file.readBytes(), ARTWORK_MAX_PX) }.getOrNull()
+            if (cached != null) {
+                target.setImageBitmap(cached)
+                return
+            }
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bytes = fetchImageBytes(url)
+            val bitmap = bytes?.let { decodeSampled(it, ARTWORK_MAX_PX) }
+            if (bytes != null && bitmap != null) runCatching { file.writeBytes(bytes) }
+            withContext(Dispatchers.Main) {
+                if (bitmap != null) target.setImageBitmap(bitmap)
+            }
+        }
+    }
+
+    // An audio card: artwork, title, the wave, transport controls, a
+    // scrubbable bar (hidden for live radio), and a Download button. It
+    // plays through the chat's one ExoPlayer — starting it pauses whatever
+    // played before — and a rebuild rebinds to the player via mediaActiveUrl.
+    @Suppress("MagicNumber", "CyclomaticComplexMethod")
+    private fun addAudioCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 56)
+        val wave = MediaWaveView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 26)
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+        }
+        cardView.addView(wave)
+        val controls = NovaUi.row(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 4) }
+        }
+        val playing = mediaActiveUrl == card.streamOrDownloadUrl && isPlayerPlaying()
+        val positionLabel = NovaUi.body(this, "", 11f, NovaUi.secondaryText(this))
+        var seekBar: android.widget.SeekBar? = null
+        if (!card.isLiveStream && card.streamOrDownloadUrl.isNotBlank()) {
+            seekBar = android.widget.SeekBar(this).apply {
+                max = 1000
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: android.widget.SeekBar, progress: Int, fromUser: Boolean
+                    ) {
+                        if (fromUser && mediaActiveUrl == card.streamOrDownloadUrl) {
+                            exoPlayer?.seekTo((durationMs() * progress / 1000).toLong())
+                        }
+                    }
+                    override fun onStartTrackingTouch(bar: android.widget.SeekBar) = Unit
+                    override fun onStopTrackingTouch(bar: android.widget.SeekBar) = Unit
+                })
+            }
+        }
+        // Created empty, then wired: the handler needs the button itself,
+        // which a lambda inside its own initializer cannot name.
+        val playButton = NovaUi.smallButton(this, if (playing) "Pause" else "Play") {}
+        playButton.setOnClickListener {
+            toggleAudioPlayback(card, playButton, wave, seekBar, positionLabel)
+        }
+        controls.addView(playButton)
+        if (!card.isLiveStream && card.streamOrDownloadUrl.isNotBlank()) {
+            controls.addView(NovaUi.smallButton(this, "-15s") { skipMedia(-15_000) })
+            controls.addView(NovaUi.smallButton(this, "+30s") { skipMedia(30_000) })
+        }
+        cardView.addView(controls)
+        cardView.addView(positionLabel)
+        seekBar?.let { cardView.addView(it) }
+        if (!card.isLiveStream && card.streamOrDownloadUrl.isNotBlank()) {
+            val actions = NovaUi.row(this)
+            actions.addView(NovaUi.smallButton(this, "Download") { downloadMediaCard(card) })
+            cardView.addView(actions)
+        }
+        content.addView(cardView)
+        // A rebuild while this card plays: rebind the poller to its views.
+        if (mediaActiveUrl == card.streamOrDownloadUrl && isPlayerPlaying()) {
+            activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel)
+            wave.active = true
+            startMediaPoller()
+        }
+    }
+
+    private fun isPlayerPlaying(): Boolean =
+        exoPlayer?.isPlaying == true || exoPlayer?.playbackState == Player.STATE_BUFFERING
+
+    private fun durationMs(): Long = (exoPlayer?.duration ?: 0L).coerceAtLeast(0L)
+
+    // Play/pause for an audio card: starting a new URL stops the old card's
+    // views (its wave settles, its button says Play) before the player moves.
+    private fun toggleAudioPlayback(
+        card: MediaCard,
+        playButton: TextView,
+        wave: MediaWaveView,
+        seekBar: android.widget.SeekBar?,
+        positionLabel: TextView
+    ) {
+        val url = card.streamOrDownloadUrl
+        if (url.isBlank()) return
+        if (mediaActiveUrl == url && exoPlayer != null) {
+            if (exoPlayer?.isPlaying == true) {
+                exoPlayer?.pause()
+                playButton.text = "Play"
+                wave.active = false
+                stopMediaPoller()
+            } else {
+                exoPlayer?.play()
+                playButton.text = "Pause"
+                wave.active = true
+                // Re-point the poller at THESE views: a rebuild while the
+                // player sat paused left activeAudioUi on views that are
+                // gone, and the bar would have followed ghosts.
+                activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel)
+                startMediaPoller()
+            }
+            return
+        }
+        // A different card (or the first play): the old one stands down.
+        activeAudioUi?.let { old ->
+            old.playButton.text = "Play"
+            old.wave.active = false
+        }
+        val player = ensurePlayer()
+        mediaActiveUrl = url
+        player.setMediaItem(MediaItem.fromUri(url))
+        player.prepare()
+        player.play()
+        playButton.text = "Pause"
+        wave.active = true
+        activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel)
+        startMediaPoller()
+    }
+
+    private fun skipMedia(deltaMs: Long) {
+        val player = exoPlayer ?: return
+        val target = (player.currentPosition + deltaMs).coerceIn(0L, durationMs().coerceAtLeast(0L))
+        player.seekTo(target)
+    }
+
+    // The chat's one player, created on first use.
+    private fun ensurePlayer(): ExoPlayer = exoPlayer ?: ExoPlayer.Builder(this).build().also {
+        exoPlayer = it
+    }
+
+    // While a card plays, its bar and time follow the player; the poller
+    // stops itself when playback ends or the views go away.
+    private fun startMediaPoller() {
+        stopMediaPoller()
+        val tick = object : Runnable {
+            @Suppress("ReturnCount", "MagicNumber")
+            override fun run() {
+                val player = exoPlayer
+                val ui = activeAudioUi
+                if (player == null || ui == null) return
+                val duration = player.duration.coerceAtLeast(0L)
+                val position = player.currentPosition.coerceAtLeast(0L)
+                ui.seek?.let { bar ->
+                    if (duration > 0) {
+                        bar.progress = (position * 1000 / duration).toInt().coerceIn(0, 1000)
+                    }
+                }
+                ui.positionLabel?.text =
+                    "${formatMediaTime(position)} / ${formatMediaTime(duration)}"
+                if (player.playbackState == Player.STATE_ENDED ||
+                    (player.playbackState == Player.STATE_IDLE && position == 0L)
+                ) {
+                    ui.playButton.text = "Play"
+                    ui.wave.active = false
+                    stopMediaPoller()
+                    return
+                }
+                if (!player.isPlaying && player.playbackState == Player.STATE_READY) {
+                    // Paused (not ended): keep the views, stop burning frames.
+                    stopMediaPoller()
+                    return
+                }
+                mediaPoller.postDelayed(this, MEDIA_POLL_MS)
+            }
+        }
+        mediaPollTick = tick
+        mediaPoller.post(tick)
+    }
+
+    private fun stopMediaPoller() {
+        mediaPollTick?.let { mediaPoller.removeCallbacks(it) }
+        mediaPollTick = null
+    }
+
+    @Suppress("MagicNumber")
+    private fun formatMediaTime(ms: Long): String {
+        val totalSeconds = ms / 1000
+        val minutes = totalSeconds / 60
+        val seconds = totalSeconds % 60
+        return "%d:%02d".format(minutes, seconds)
+    }
+
+    // A video card: the chat's one player drives a compact PlayerView (its
+    // own controls give play/pause, scrubbing and fullscreen), and a
+    // Download button saves the file. Starting it stands the audio card down.
+    @Suppress("MagicNumber")
+    private fun addVideoCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val url = card.streamOrDownloadUrl
+        if (url.isBlank()) {
+            cardView.addView(NovaUi.body(this, "No video to play.", 12f))
+            content.addView(cardView)
+            return
+        }
+        activeAudioUi?.let { old ->
+            old.playButton.text = "Play"
+            old.wave.active = false
+        }
+        stopMediaPoller()
+        val playerView = PlayerView(this).apply {
+            useController = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 200)
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+        }
+        val player = ensurePlayer()
+        mediaActiveUrl = url
+        player.setMediaItem(MediaItem.fromUri(url))
+        player.prepare()
+        playerView.setPlayer(player)
+        cardView.addView(playerView)
+        val actions = NovaUi.row(this)
+        actions.addView(NovaUi.smallButton(this, "Download") { downloadMediaCard(card) })
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    // A card's file into the public folder its kind belongs in (podcasts,
+    // music, movies, pictures, downloads), with the system's own progress
+    // notification. True when the download started.
+    @Suppress("DEPRECATION")
+    private fun enqueueMediaDownload(
+        url: String,
+        fileName: String,
+        dir: String,
+        mime: String,
+        title: String
+    ): Boolean {
+        if (url.isBlank()) return false
+        return runCatching {
+            val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val request = DownloadManager.Request(Uri.parse(url))
+                .setTitle(title)
+                .setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                .setDestinationInExternalPublicDir(dir, fileName)
+            if (mime.isNotBlank()) request.setMimeType(mime)
+            manager.enqueue(request)
+            true
+        }.getOrDefault(false)
+    }
+
+    // The file's name: the URL's own when it has one, the title otherwise,
+    // with the card's extension kept.
+    private fun mediaFileName(card: MediaCard, fallbackExt: String): String {
+        val fromUrl = card.streamOrDownloadUrl.substringAfterLast('/').substringBefore('?')
+        val base = fromUrl.ifBlank {
+            card.title.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(40)
+                .ifBlank { "strata_media" }
+        }
+        val ext = card.fileExtension.ifBlank { fallbackExt }
+        return if (base.endsWith(".$ext", ignoreCase = true)) base else "$base.$ext"
+    }
+
+    private fun downloadDirFor(card: MediaCard): String = when (card.mediaType) {
+        MediaCard.TYPE_AUDIO -> when {
+            card.payloadJson.optBoolean("radio") -> Environment.DIRECTORY_MUSIC
+            card.payloadJson.optString("podcast").isNotBlank() -> Environment.DIRECTORY_PODCASTS
+            else -> Environment.DIRECTORY_MUSIC
+        }
+        MediaCard.TYPE_VIDEO -> Environment.DIRECTORY_MOVIES
+        MediaCard.TYPE_WALLPAPER -> Environment.DIRECTORY_PICTURES
+        else -> Environment.DIRECTORY_DOWNLOADS
+    }
+
+    private fun downloadMediaCard(card: MediaCard) {
+        val name = mediaFileName(card, "bin")
+        val mime = android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(card.fileExtension.lowercase())
+            ?: "application/octet-stream"
+        val ok = enqueueMediaDownload(
+            card.streamOrDownloadUrl, name, downloadDirFor(card), mime, card.title
+        )
+        toast(
+            if (ok) "Downloading $name — the notification tracks it."
+            else "Could not start the download."
+        )
+    }
+
+    // A card of a kind this build does not know yet: still worth showing —
+    // its title, its line, and its link when it has one.
+    private fun addGenericMediaCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        if (card.streamOrDownloadUrl.isNotBlank()) {
+            val actions = NovaUi.row(this)
+            actions.addView(
+                NovaUi.smallButton(this, "Open") {
+                    runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(card.streamOrDownloadUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
+            )
+            cardView.addView(actions)
+        }
+        content.addView(cardView)
+    }
+
+    // An app card with its two actions: "Download APK" saves the file into
+    // Downloads and stops there; "Install" (or "Open App" when it is already
+    // installed) checks the unknown-sources right, reuses a file already in
+    // Downloads when there is one, and hands the apk to Android's installer
+    // when the download completes.
+    private fun addApkCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 48)
+        val installed = card.packageName.isNotBlank() &&
+            packageManager.getLaunchIntentForPackage(card.packageName) != null
+        val actions = NovaUi.row(this)
+        if (installed) {
+            actions.addView(
+                NovaUi.smallButton(this, "Open App") { MediaLocal.openApp(this, card.packageName) }
+            )
+        }
+        actions.addView(
+            NovaUi.smallButton(this, "Download APK") {
+                val name = mediaFileName(card, "apk")
+                val id = apkDownloadHelper?.downloadOnly(card.streamOrDownloadUrl, name) ?: -1L
+                toast(
+                    if (id != -1L) "Downloading $name to Downloads."
+                    else "Could not start the download."
+                )
+            }
+        )
+        if (!installed) {
+            actions.addView(NovaUi.smallButton(this, "Install") { installApkCard(card) })
+        }
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    private fun installApkCard(card: MediaCard) {
+        val helper = apkDownloadHelper ?: return
+        val name = mediaFileName(card, "apk")
+        // A file an earlier tap already saved: straight to the installer.
+        helper.existingDownload(name)?.let { file ->
+            helper.installFile(file)
+            return
+        }
+        val started = helper.downloadAndInstall(card.streamOrDownloadUrl, name)
+        toast(
+            if (started) "Downloading $name — the installer opens when it lands."
+            else "Allow installs from Strata first, then tap Install again."
+        )
+    }
+
+    // An ebook (or any download-only card): its file, and one button.
+    private fun addDownloadOnlyCard(
+        content: LinearLayout,
+        card: MediaCard,
+        buttonLabel: String,
+        dir: String
+    ) {
+        val cardView = mediaCardShell(card, artworkPx = 48)
+        val actions = NovaUi.row(this)
+        actions.addView(
+            NovaUi.smallButton(this, buttonLabel) {
+                val name = mediaFileName(card, card.fileExtension.ifBlank { "epub" })
+                val mime = android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(card.fileExtension.lowercase())
+                    ?: "application/octet-stream"
+                val ok = enqueueMediaDownload(card.streamOrDownloadUrl, name, dir, mime, card.title)
+                toast(if (ok) "Downloading $name." else "Could not start the download.")
+            }
+        )
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    // A wallpaper: a preview, Set Home / Set Lock (the picture itself,
+    // centre-cropped to the screen), and Download into Pictures.
+    @Suppress("MagicNumber")
+    private fun addWallpaperCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundResource(R.drawable.bg_nova_chip)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 180)
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+        }
+        loadMediaArtwork(card.streamOrDownloadUrl.ifBlank { card.artworkUrl }, preview)
+        cardView.addView(preview)
+        val actions = NovaUi.row(this)
+        actions.addView(
+            NovaUi.smallButton(this, "Set Home") {
+                setWallpaperCard(card, android.app.WallpaperManager.FLAG_SYSTEM)
+            }
+        )
+        actions.addView(
+            NovaUi.smallButton(this, "Set Lock") {
+                setWallpaperCard(card, android.app.WallpaperManager.FLAG_LOCK)
+            }
+        )
+        actions.addView(
+            NovaUi.smallButton(this, "Download") {
+                val name = mediaFileName(card, "jpg")
+                val ok = enqueueMediaDownload(
+                    card.streamOrDownloadUrl, name,
+                    Environment.DIRECTORY_PICTURES, "image/jpeg", card.title
+                )
+                toast(if (ok) "Saving $name to Pictures." else "Could not start the download.")
+            }
+        )
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    @Suppress("MagicNumber")
+    private fun setWallpaperCard(card: MediaCard, target: Int) {
+        val url = card.streamOrDownloadUrl.ifBlank { card.artworkUrl }
+        if (url.isBlank()) return
+        toast("Setting the wallpaper…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bytes = fetchImageBytes(url)
+            val bitmap = bytes?.let { decodeSampled(it, 1600) }
+            withContext(Dispatchers.Main) {
+                if (bitmap == null) {
+                    toast("The picture would not load.")
+                    return@withContext
+                }
+                val ok = runCatching {
+                    NovaMedia.setWallpaper(this@AiActivity, bitmap, target)
+                    true
+                }.getOrDefault(false)
+                toast(if (ok) "Wallpaper set." else "This phone would not take that wallpaper.")
+            }
+        }
+    }
+
+    // The phone's own controls: quick toggles (flashlight, do-not-disturb,
+    // brightness) or one-tap deep links (Wi-Fi, Bluetooth, battery saver,
+    // timer, alarm, apps, navigation), by the card's payload shape.
+    private fun addSystemControlCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val payload = card.payloadJson
+        if (payload.optString("control") == MediaCard.CONTROL_LINKS) {
+            addLinkRows(cardView, payload)
+        } else {
+            addToggleRows(cardView, payload)
+        }
+        content.addView(cardView)
+    }
+
+    @Suppress("MagicNumber", "LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
+    private fun addToggleRows(cardView: LinearLayout, payload: JSONObject) {
+        val toggles = MediaCard.jsonArray(payload, "toggles")
+        if (toggles.isEmpty()) {
+            cardView.addView(NovaUi.body(this, "No controls this phone exposes.", 12f))
+            return
+        }
+        toggles.forEach { toggle ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = NovaUi.dp(this@AiActivity, 4) }
+            }
+            val label = toggle.optString("label")
+            row.addView(
+                NovaUi.body(this, label, 13f, NovaUi.primaryText(this)),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            when (toggle.optString("kind")) {
+                "flashlight" -> {
+                    var on = toggle.optBoolean("on")
+                    // Created empty, then wired: the handler names the button.
+                    val button = NovaUi.smallButton(this, if (on) "On" else "Off") {}
+                    button.setOnClickListener {
+                        val next = !on
+                        if (MediaLocal.setTorch(this@AiActivity, next)) {
+                            on = next
+                            button.text = if (on) "On" else "Off"
+                        } else {
+                            toast("The flashlight is busy in another app.")
+                        }
+                    }
+                    row.addView(button)
+                }
+                "dnd" -> {
+                    if (toggle.optBoolean("needsGrant")) {
+                        row.addView(
+                            NovaUi.smallButton(this, "Allow") {
+                                openSystemScreen("android.settings.notification.zen")
+                            }
+                        )
+                    } else {
+                        var on = toggle.optBoolean("on")
+                        val button = NovaUi.smallButton(this, if (on) "On" else "Off") {}
+                        button.setOnClickListener {
+                            val next = !on
+                            if (MediaLocal.setDnd(this@AiActivity, next)) {
+                                on = next
+                                button.text = if (on) "On" else "Off"
+                            } else {
+                                toast("Do not disturb could not be changed.")
+                            }
+                        }
+                        row.addView(button)
+                    }
+                }
+                "brightness" -> {
+                    if (toggle.optBoolean("needsGrant")) {
+                        row.addView(
+                            NovaUi.smallButton(this, "Allow") {
+                                openSystemScreen(Settings.ACTION_MANAGE_WRITE_SETTINGS)
+                            }
+                        )
+                    } else {
+                        val level = toggle.optInt("value", 128).coerceIn(0, 255)
+                        val bar = android.widget.SeekBar(this).apply {
+                            max = 255
+                            progress = level
+                            layoutParams = LinearLayout.LayoutParams(
+                                NovaUi.dp(this@AiActivity, 140),
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            )
+                            setOnSeekBarChangeListener(object :
+                                android.widget.SeekBar.OnSeekBarChangeListener {
+                                override fun onProgressChanged(
+                                    bar: android.widget.SeekBar, progress: Int, fromUser: Boolean
+                                ) {
+                                    if (fromUser) MediaLocal.setBrightness(this@AiActivity, progress)
+                                }
+                                override fun onStartTrackingTouch(bar: android.widget.SeekBar) = Unit
+                                override fun onStopTrackingTouch(bar: android.widget.SeekBar) = Unit
+                            })
+                        }
+                        row.addView(bar)
+                    }
+                }
+            }
+            cardView.addView(row)
+        }
+    }
+
+    private fun addLinkRows(cardView: LinearLayout, payload: JSONObject) {
+        val links = MediaCard.jsonArray(payload, "links")
+        if (links.isEmpty()) {
+            cardView.addView(NovaUi.body(this, "No shortcuts.", 12f))
+            return
+        }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        links.forEach { link ->
+            column.addView(
+                NovaUi.smallButton(this, link.optString("label")) { runControlLink(link) },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = NovaUi.dp(this@AiActivity, 4) }
+            )
+        }
+        cardView.addView(column)
+    }
+
+    private fun runControlLink(link: JSONObject) {
+        when (link.optString("kind")) {
+            "settings" -> openSystemScreen(link.optString("action"))
+            "timer" -> MediaLocal.openTimer(this, link.optLong("seconds"))
+            "alarm" -> MediaLocal.openAlarm(this, link.optInt("hour"), link.optInt("minute"))
+            "open_app" -> MediaLocal.openApp(this, link.optString("package"))
+            "navigate" -> MediaLocal.navigate(this, link.optString("place"))
+        }
+    }
+
+    private fun openSystemScreen(action: String) {
+        val ok = runCatching {
+            startActivity(
+                Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        }.getOrDefault(false)
+        if (!ok) toast("That screen is not available on this phone.")
+    }
+
+    // Local files and contacts: a row per hit — a file with Open, a contact
+    // with Call and Message — or the permission button when the search needs
+    // one first.
+    @Suppress("MagicNumber", "LongMethod")
+    private fun addLocalFinderCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val payload = card.payloadJson
+        if (payload.optBoolean("needsPermission")) {
+            cardView.addView(
+                NovaUi.smallButton(this, "Allow contacts") {
+                    runCatching {
+                        contactsPermissionLauncher.launch(android.Manifest.permission.READ_CONTACTS)
+                    }
+                }
+            )
+            content.addView(cardView)
+            return
+        }
+        val entries = MediaCard.jsonArray(payload, "entries")
+        if (entries.isEmpty()) {
+            cardView.addView(NovaUi.body(this, "Nothing found.", 12f))
+            content.addView(cardView)
+            return
+        }
+        entries.forEach { entry ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = NovaUi.dp(this@AiActivity, 4) }
+            }
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(NovaUi.body(this, entry.optString("name"), 13f, NovaUi.primaryText(this)))
+            texts.addView(NovaUi.body(this, entry.optString("detail"), 11.5f))
+            row.addView(
+                texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            val phone = entry.optString("phone")
+            if (phone.isNotBlank()) {
+                row.addView(
+                    NovaUi.smallButton(this, "Call") {
+                        runCatching {
+                            startActivity(
+                                Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }
+                    }
+                )
+                row.addView(
+                    NovaUi.smallButton(this, "Message") {
+                        runCatching {
+                            startActivity(
+                                Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$phone"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }
+                    }
+                )
+            } else {
+                row.addView(
+                    NovaUi.smallButton(this, "Open") {
+                        openLocalFile(entry.optString("uri"), entry.optString("name"))
+                    }
+                )
+            }
+            cardView.addView(row)
+        }
+        content.addView(cardView)
+    }
+
+    private fun openLocalFile(uriText: String, name: String) {
+        if (uriText.isBlank()) return
+        val mime = android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+            ?: "*/*"
+        val ok = runCatching {
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(Uri.parse(uriText), mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        }.getOrDefault(false)
+        if (!ok) toast("No app can open that file.")
+    }
+
+    // A utility card: weather, a recipe, a currency/math result, or a QR
+    // code — each its own compact layout.
+    private fun addUtilityCard(content: LinearLayout, card: MediaCard) {
+        when (card.payloadJson.optString("utility")) {
+            MediaCard.UTIL_WEATHER -> addWeatherUtility(content, card)
+            MediaCard.UTIL_RECIPE -> addRecipeUtility(content, card)
+            MediaCard.UTIL_CURRENCY_MATH -> addCurrencyMathUtility(content, card)
+            MediaCard.UTIL_QR -> addQrUtility(content, card)
+            else -> addGenericMediaCard(content, card)
+        }
+    }
+
+    @Suppress("MagicNumber")
+    private fun addWeatherUtility(content: LinearLayout, card: MediaCard) {
+        val payload = card.payloadJson
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val tempText = WeatherUnits.temp(this, payload.optDouble("tempC"))
+        val (_, condition) = GeoWeather.describe(payload.optInt("code"), true)
+        val big = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        big.addView(NovaUi.title(this, tempText, 30f))
+        big.addView(
+            NovaUi.body(this, "  $condition", 13f),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        cardView.addView(big)
+        val high = WeatherUnits.temp(this, payload.optDouble("highC"))
+        val low = WeatherUnits.temp(this, payload.optDouble("lowC"))
+        val precip = payload.optInt("precipProb")
+        val wind = payload.optDouble("windKmh")
+        val windText = if (WeatherUnits.fahrenheit(this)) {
+            "${(wind * 0.621371).toInt()} mph"
+        } else {
+            "${wind.toInt()} km/h"
+        }
+        cardView.addView(
+            NovaUi.body(this, "High $high · Low $low · Rain $precip% · Wind $windText", 12.5f)
+        )
+        content.addView(cardView)
+    }
+
+    @Suppress("MagicNumber")
+    private fun addRecipeUtility(content: LinearLayout, card: MediaCard) {
+        val payload = card.payloadJson
+        val cardView = mediaCardShell(card, artworkPx = 64)
+        val ingredients = MediaCard.jsonArray(payload, "ingredients")
+        if (ingredients.isNotEmpty()) {
+            cardView.addView(
+                NovaUi.body(this, "Ingredients — tick them off:", 12.5f, NovaUi.primaryText(this))
+            )
+            ingredients.forEach { ingredient ->
+                val measure = ingredient.optString("measure")
+                val text = ingredient.optString("name") +
+                    if (measure.isNotBlank()) " — $measure" else ""
+                cardView.addView(
+                    CheckBox(this).apply {
+                        this.text = text
+                        setTextColor(NovaUi.primaryText(this@AiActivity))
+                        textSize = 12.5f
+                    }
+                )
+            }
+        }
+        val instructions = payload.optString("instructions")
+        if (instructions.isNotBlank()) {
+            cardView.addView(NovaUi.body(this, instructions.take(900), 12.5f))
+        }
+        val actions = NovaUi.row(this)
+        actions.addView(
+            NovaUi.smallButton(this, "Start cooking timer") {
+                val minutes = Regex("(\\d+)\\s*(min|minute)").find(instructions.lowercase())
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 30
+                MediaLocal.openTimer(this, minutes * 60L)
+            }
+        )
+        val youtube = payload.optString("youtubeUrl")
+        if (youtube.isNotBlank()) {
+            actions.addView(
+                NovaUi.smallButton(this, "Watch") {
+                    runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(youtube))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
+            )
+        }
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    @Suppress("MagicNumber")
+    private fun addCurrencyMathUtility(content: LinearLayout, card: MediaCard) {
+        val payload = card.payloadJson
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val result = payload.optString("result")
+        val big = NovaUi.title(this, result, 24f)
+        big.setTextIsSelectable(true)
+        cardView.addView(big)
+        val expression = payload.optString("expression")
+        val rate = payload.optString("rate")
+        val detail = buildString {
+            if (expression.isNotBlank()) append(expression)
+            if (rate.isNotBlank()) {
+                if (isNotEmpty()) append(" · ")
+                append("rate $rate")
+            }
+        }
+        if (detail.isNotBlank()) {
+            cardView.addView(NovaUi.body(this, detail, 12f))
+        }
+        val actions = NovaUi.row(this)
+        actions.addView(
+            NovaUi.smallButton(this, "Copy") {
+                val manager = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                manager.setPrimaryClip(android.content.ClipData.newPlainText("result", result))
+                toast("Copied.")
+            }
+        )
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    @Suppress("MagicNumber")
+    private fun addQrUtility(content: LinearLayout, card: MediaCard) {
+        val payload = card.payloadJson
+        val text = payload.optString("text")
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val bitmap = MediaLocal.qrBitmap(text, QR_SIZE_PX)
+        if (bitmap == null) {
+            cardView.addView(NovaUi.body(this, "That QR code could not be drawn.", 12f))
+            content.addView(cardView)
+            return
+        }
+        val image = ImageView(this).apply {
+            setImageBitmap(bitmap)
+            layoutParams = LinearLayout.LayoutParams(
+                NovaUi.dp(this@AiActivity, 220), NovaUi.dp(this@AiActivity, 220)
+            ).apply {
+                topMargin = NovaUi.dp(this@AiActivity, 6)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        }
+        cardView.addView(image)
+        val actions = NovaUi.row(this)
+        actions.addView(NovaUi.smallButton(this, "Share") { shareQrCode(bitmap, text) })
+        actions.addView(
+            NovaUi.smallButton(this, "Save") {
+                val saved = NovaMedia.saveBitmapToGallery(
+                    this@AiActivity, bitmap, "strata_qr_${System.currentTimeMillis()}.jpg"
+                )
+                toast(if (saved != null) "Saved to Pictures." else "Could not save the QR code.")
+            }
+        )
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    // The QR as a picture: written into the FileProvider's share staging area
+    // and sent through the share sheet (a content:// URI the receiving app
+    // can read).
+    @Suppress("MagicNumber")
+    private fun shareQrCode(bitmap: Bitmap, text: String) {
+        val ok = runCatching {
+            val dir = File(cacheDir, "share").apply { mkdirs() }
+            val file = File(dir, "qr_${System.currentTimeMillis()}.png")
+            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", file
+            )
+            startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "image/png"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_TEXT, text)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    },
+                    null
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (!ok) toast("Could not share the QR code.")
     }
 
     // The designed avatar, as a card under the reply: its face, and Save /
@@ -4090,6 +5149,17 @@ class AiActivity : AppCompatActivity() {
         // The marker line a live price chart rides on in a chat reply.
         private const val CHART_JSON_MARKER = "CHART_JSON:"
         private val CHART_JSON_REGEX = Regex("""CHART_JSON:\s*(\{.*\})""")
+
+        // The marker lines a media card rides on in a chat reply (one per
+        // card): the media system's whole payload, re-parsed on reopen.
+        private const val MEDIA_CARD_JSON_MARKER = "MEDIA_CARD_JSON:"
+        private val MEDIA_CARD_JSON_REGEX = Regex("""MEDIA_CARD_JSON:\s*(\{.*\})""")
+
+        // How often a playing card's bar and time follow the player, the
+        // pixel cap a card's artwork is decoded to, and the QR's side.
+        private const val MEDIA_POLL_MS = 500L
+        private const val ARTWORK_MAX_PX = 512
+        private const val QR_SIZE_PX = 512
 
         // How long the avatar stays in its responding state after an answer
         // lands before settling back to idle.

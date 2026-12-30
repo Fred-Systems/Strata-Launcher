@@ -63,6 +63,16 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- The Updates screen installs the downloaded release APK. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- The media system's alarm/timer cards open the clock app's own
+         confirmations (AlarmClock intents); this normal permission is what
+         the system expects a caller setting alarms to declare. -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <!-- The media system's local-file finder lists documents on the older
+         storage model (Android 12 and below); Android 13+ serves the same
+         listing through MediaStore without it. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />

@@ -28,8 +28,8 @@ android {
         applicationId = "com.fredsystems.strata"
         minSdk = 28
         targetSdk = 36
-        versionCode = 78
-        versionName = "v0.4.42"
+        versionCode = 79
+        versionName = "v0.4.43"
         // For app/src/androidTest (SmokeTest): read its warning before
         // running it on a phone in use.
         testInstrumentationRunner = "com.supernova.launcher.LauncherTestRunner"
@@ -199,6 +199,12 @@ dependencies {
     implementation(libs.serialization.json)
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.fragment.ktx)
+
+    // Media cards in the AI chat: inline audio/video playback (Media3
+    // ExoPlayer + its PlayerView) and on-device QR generation (ZXing core).
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.ui)
+    implementation(libs.zxing.core)
 
     // Installs the baseline profile on devices that take one (API 28+), so a
     // fresh install runs pre-compiled code for the start-up path the
