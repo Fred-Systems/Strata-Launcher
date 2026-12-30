@@ -4132,14 +4132,16 @@ class LauncherActivity :
     }
 
     private fun launchApp(app: LaunchableApp, anchor: View? = null) {
-        // Safe Mode's Settings lock: opening the system Settings app asks
-        // for the Safe code first (specific setting panels opened directly
-        // by tile or shortcut are not LaunchableApp launches and pass).
+        // The Settings lock: opening the system Settings app while it is
+        // locked opens the built-in Phone settings as the disguise (its
+        // search bar takes the Safe or restricted code to open the real
+        // Settings). Specific setting panels opened directly by tile or
+        // shortcut are not LaunchableApp launches and pass.
         if (app.packageName == "com.android.settings" &&
             com.supernova.launcher.features.SafeSettingsGateActivity.shouldGate(this)
         ) {
             startActivity(
-                com.supernova.launcher.features.SafeSettingsGateActivity.gateIntent(this)
+                com.supernova.launcher.features.PhoneSettingsActivity.disguiseIntent(this)
             )
             return
         }

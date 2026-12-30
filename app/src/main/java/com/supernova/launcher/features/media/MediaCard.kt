@@ -77,8 +77,19 @@ data class MediaCard(
 
         @Suppress("ReturnCount")
         fun fromJson(json: JSONObject): MediaCard? {
-            val mediaType = json.optString("mediaType")
-            if (mediaType.isBlank()) return null
+            val rawType = json.optString("mediaType").trim().lowercase()
+            if (rawType.isBlank()) return null
+            // A card written by hand (or by the model before it was told not
+            // to) sometimes names a kind this app does not have a column
+            // for — "music", "radio", "song". They are audio all the same,
+            // so they land on the audio card instead of showing as raw text;
+            // a radio station is a live stream (no scrubber).
+            val live = rawType in setOf("radio", "station", "live", "livestream", "stream")
+            val mediaType = when (rawType) {
+                "music", "song", "songs", "track", "tracks",
+                "radio", "station", "live", "livestream", "stream" -> TYPE_AUDIO
+                else -> rawType
+            }
             val title = json.optString("title")
             if (title.isBlank()) return null
             return MediaCard(
@@ -90,7 +101,7 @@ data class MediaCard(
                 fileExtension = json.optString("fileExtension"),
                 versionName = json.optString("versionName"),
                 packageName = json.optString("packageName"),
-                isLiveStream = json.optBoolean("isLiveStream"),
+                isLiveStream = json.optBoolean("isLiveStream") || live,
                 payloadJson = json.optJSONObject("payloadJson") ?: JSONObject()
             )
         }

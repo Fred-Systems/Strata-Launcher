@@ -26,6 +26,13 @@ object MediaFetchers {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 20_000
     private const val USER_AGENT = "StrataLauncher/1.0 (media system)"
+
+    // probeOnce outcomes and the throttle retry.
+    private const val PROBE_NO = 0
+    private const val PROBE_THROTTLED = 1
+    private const val PROBE_OK = 2
+    private const val PROBE_ATTEMPTS = 2
+    private const val PROBE_RETRY_DELAY_MS = 600L
     private const val BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
 
@@ -293,9 +300,25 @@ object MediaFetchers {
     // carry a media signature (mp4 ftyp, WebM, MP3 frame/ID3, Ogg). This is
     // what stops cards from offering files that cannot play or download —
     // candidates are probed in order and the first real media wins.
-    @Suppress("MagicNumber", "ReturnCount")
     fun probePlayable(url: String, video: Boolean): Boolean {
         if (!url.startsWith("http")) return false
+        // Archive.org answers 503/429 in bursts while it throttles; one
+        // short pause and a second look rides those out instead of writing
+        // a playable file off as dead.
+        repeat(PROBE_ATTEMPTS) { attempt ->
+            val result = probeOnce(url, video)
+            if (result != PROBE_THROTTLED || attempt == PROBE_ATTEMPTS - 1) {
+                return result == PROBE_OK
+            }
+            Thread.sleep(PROBE_RETRY_DELAY_MS)
+        }
+        return false
+    }
+
+    // PROBE_OK when the bytes are real media, PROBE_THROTTLED when the host
+    // is merely busy (worth one more look), PROBE_NO otherwise.
+    @Suppress("MagicNumber")
+    private fun probeOnce(url: String, video: Boolean): Int {
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -307,25 +330,27 @@ object MediaFetchers {
                 setRequestProperty("Range", "bytes=0-2047")
             }
             val code = connection.responseCode
-            if (code !in 200..299) return false
+            if (code == 503 || code == 429) return PROBE_THROTTLED
+            if (code !in 200..299) return PROBE_NO
             val type = connection.contentType?.lowercase().orEmpty()
             if (type.contains("text/html") || type.contains("application/json") ||
                 type.contains("text/xml") || type.contains("application/xml")
-            ) return false
-            if (code == 200 && connection.contentLengthLong in 1..8192) return false
+            ) return PROBE_NO
+            if (code == 200 && connection.contentLengthLong in 1..8192) return PROBE_NO
             val buffer = ByteArray(2048)
             val read = connection.inputStream.use { it.read(buffer) }
-            if (read < 4) return false
+            if (read < 4) return PROBE_NO
             val head = buffer.copyOf(read)
-            when {
+            val playable = when {
                 video -> isMp4Head(head) || isWebmHead(head)
                 type.startsWith("audio/") -> true
                 isMp3Head(head) || isOggHead(head) || isMp4Head(head) -> true
                 else -> false
             }
+            if (playable) PROBE_OK else PROBE_NO
         } catch (e: java.io.IOException) {
             com.supernova.launcher.Diagnostics.caught("media probe", e)
-            false
+            PROBE_NO
         } finally {
             connection?.disconnect()
         }
@@ -416,9 +441,10 @@ object MediaFetchers {
         return scored.sortedByDescending { it.first }.take(4).map { it.second }
     }
 
-    // The first candidate whose bytes pass the probe; the best-scoring one
-    // when every probe fails (a transient network hiccup should not turn a
-    // playable card into no card at all).
+    // The first candidate whose bytes pass the probe — and only that one.
+    // An unverified candidate is never offered: a card that then fails to
+    // play or download is worse than no card, so when nothing verifies the
+    // search comes up empty and the ask falls through to another source.
     private fun firstPlayable(
         candidates: List<Pair<String, String>>,
         video: Boolean
@@ -426,7 +452,7 @@ object MediaFetchers {
         for (candidate in candidates) {
             if (probePlayable(candidate.second, video = video)) return candidate
         }
-        return candidates.firstOrNull()
+        return null
     }
 
     private fun archiveAudioScore(lowerName: String, format: String, sizeBytes: Long): Int? {

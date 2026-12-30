@@ -111,14 +111,18 @@ class SupernovaAccessibilityService : AccessibilityService() {
         if ((pkg == "com.android.settings" || pkg.endsWith(".settings")) && isSettingsHome &&
             com.supernova.launcher.features.SafeSettingsGateActivity.shouldGate(this)
         ) {
-            // One gate at a time: Settings keeps reporting its window
-            // behind the gate, and stacking gates would queue them.
+            // The disguise: instead of a "Settings are locked" screen (which
+            // would give the lock away), open the built-in Phone settings —
+            // it reads as an ordinary settings list, and typing the Safe or
+            // restricted code into its search bar opens the real Settings.
+            // One gate at a time: Settings keeps reporting its window behind
+            // the disguise, and stacking would queue them.
             val nowGate = System.currentTimeMillis()
             if (nowGate - gateLaunchedAt > 3000) {
                 gateLaunchedAt = nowGate
                 runCatching {
                     startActivity(
-                        com.supernova.launcher.features.SafeSettingsGateActivity.gateIntent(this)
+                        com.supernova.launcher.features.PhoneSettingsActivity.disguiseIntent(this)
                     )
                 }
             }

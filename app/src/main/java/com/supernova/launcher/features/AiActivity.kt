@@ -3447,17 +3447,79 @@ class AiActivity : AppCompatActivity() {
             .take(MAX_AVATAR_CARDS)
             .toList()
 
-    // The reply as it should read: the AVATAR_JSON/CHART_JSON/MEDIA_CARD_JSON
-    // lines are machinery, not prose, so they come out (their cards show
-    // instead).
-    private fun stripAvatarMarker(text: String): String =
-        text.lineSequence()
-            .filter {
-                !it.contains(AVATAR_JSON_MARKER) && !it.startsWith(CHART_JSON_MARKER) &&
-                    !it.startsWith(MEDIA_CARD_JSON_MARKER)
-            }
+    // The reply as it should read: the AVATAR_JSON/CHART_JSON lines and the
+    // MEDIA_CARD_JSON markers (with their payloads, which may run over
+    // several lines) are machinery, not prose, so they come out — their
+    // cards show instead.
+    private fun stripAvatarMarker(text: String): String {
+        val kept = StringBuilder()
+        var copied = 0
+        mediaCardJsonRanges(text).forEach { range ->
+            kept.append(text, copied, range[MEDIA_RANGE_MARKER])
+            var after = range[MEDIA_RANGE_END] + 1
+            // Swallow the newline the card's line ended with, so no blank
+            // line is left where it was.
+            if (after < text.length && text[after] == '\n') after++
+            copied = after
+        }
+        kept.append(text, copied, text.length)
+        return kept.toString().lineSequence()
+            .filter { !it.contains(AVATAR_JSON_MARKER) && !it.startsWith(CHART_JSON_MARKER) }
             .joinToString("\n")
             .trim()
+    }
+
+    // Every "MEDIA_CARD_JSON:" marker in a reply together with its JSON
+    // object, brace-matched and string-aware: a card written across several
+    // lines (or holding braces inside its text) is read whole, where the old
+    // single-line regex left it showing as raw text. Each range is
+    // [markerStart, jsonStart, jsonEnd]. The brace walker is inherently
+    // branchy (string/escape/depth states), so the complexity suppresses are
+    // the honest description of it.
+    @Suppress("NestedBlockDepth", "CyclomaticComplexMethod")
+    private fun mediaCardJsonRanges(text: String): List<IntArray> {
+        val ranges = mutableListOf<IntArray>()
+        var searchFrom = 0
+        while (searchFrom < text.length) {
+            val markerAt = text.indexOf(MEDIA_CARD_JSON_MARKER, searchFrom)
+            if (markerAt < 0) break
+            var jsonStart = markerAt + MEDIA_CARD_JSON_MARKER.length
+            while (jsonStart < text.length && text[jsonStart].isWhitespace()) jsonStart++
+            if (jsonStart >= text.length || text[jsonStart] != '{') {
+                searchFrom = markerAt + MEDIA_CARD_JSON_MARKER.length
+                continue
+            }
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var end = -1
+            var k = jsonStart
+            while (k < text.length) {
+                val c = text[k]
+                when {
+                    escaped -> escaped = false
+                    inString && c == '\\' -> escaped = true
+                    c == '"' -> inString = !inString
+                    !inString && c == '{' -> depth++
+                    !inString && c == '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            end = k
+                            break
+                        }
+                    }
+                }
+                k++
+            }
+            if (end >= 0) {
+                ranges += intArrayOf(markerAt, jsonStart, end)
+                searchFrom = end + 1
+            } else {
+                searchFrom = markerAt + MEDIA_CARD_JSON_MARKER.length
+            }
+        }
+        return ranges
+    }
 
     private fun chartConfigsFromText(text: String): List<LiveLookup.ChartData> =
         CHART_JSON_REGEX.findAll(text)
@@ -3467,11 +3529,13 @@ class AiActivity : AppCompatActivity() {
             .toList()
 
     // The media cards carried in an assistant reply (its MEDIA_CARD_JSON
-    // lines, one per card), capped so a reply cannot flood the column.
+    // markers, one per card — single- or multi-line), capped so a reply
+    // cannot flood the column.
     private fun mediaCardsFromText(text: String): List<MediaCard> =
-        MEDIA_CARD_JSON_REGEX.findAll(text)
-            .mapNotNull { match ->
-                runCatching { MediaCard.fromJson(JSONObject(match.groupValues[1])) }.getOrNull()
+        mediaCardJsonRanges(text)
+            .mapNotNull { range ->
+                val json = text.substring(range[MEDIA_RANGE_JSON_START], range[MEDIA_RANGE_END] + 1)
+                runCatching { MediaCard.fromJson(JSONObject(json)) }.getOrNull()
             }
             .take(MediaCard.maxCards())
             .toList()
@@ -5379,8 +5443,8 @@ class AiActivity : AppCompatActivity() {
         }
         column.addView(finalOnly)
         column.addView(NovaUi.body(this,
-            "Off (the default): replies stream in as they are written, code included. " +
-                "On: wait for the whole reply, then show it once, formatted.", 13f))
+            "On (the default): wait for the whole reply, then show it once, formatted. " +
+                "Off: replies stream in as they are written, code included.", 13f))
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -6079,7 +6143,12 @@ class AiActivity : AppCompatActivity() {
         // The marker lines a media card rides on in a chat reply (one per
         // card): the media system's whole payload, re-parsed on reopen.
         private const val MEDIA_CARD_JSON_MARKER = "MEDIA_CARD_JSON:"
-        private val MEDIA_CARD_JSON_REGEX = Regex("""MEDIA_CARD_JSON:\s*(\{.*\})""")
+
+        // Indices into a mediaCardJsonRanges entry: where the marker starts,
+        // where the JSON object starts, where it ends.
+        private const val MEDIA_RANGE_MARKER = 0
+        private const val MEDIA_RANGE_JSON_START = 1
+        private const val MEDIA_RANGE_END = 2
 
         // How often a playing card's bar and time follow the player, the
         // pixel cap a card's artwork is decoded to, and the QR's side.
