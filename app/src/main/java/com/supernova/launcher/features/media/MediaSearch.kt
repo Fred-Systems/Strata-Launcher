@@ -42,7 +42,8 @@ object MediaSearch {
         "recipe for", "recipe of", "how to make ", "how do i make ", "ingredients for",
         "weather in", "forecast for", "forecast in", "temperature in",
         "flashlight", "torch", "do not disturb", "dnd ", "quiet mode",
-        "brightness", "quick toggles", "phone controls", "system settings",
+        "brightness", "volume", "louder", "softer", "quieter", "mute", "unmute",
+        "quick toggles", "phone controls", "system settings",
         "turn on the ", "turn off the ", "wifi settings", "wi-fi settings",
         "bluetooth settings", "battery saver", "set a timer", "set timer",
         "timer for", "set an alarm", "set alarm", "alarm for", "alarm at",
@@ -307,6 +308,10 @@ object MediaSearch {
                 emptyList()
             )
         }
+        // Volume: "lower the volume", "volume up", "set volume to 50%",
+        // "mute it". Direct asks run at once (the system panel shows);
+        // anything vaguer gets the controls card with a volume slider.
+        volumeResult(context, t)?.let { return it }
         // The clock's timer and alarm: parse the time, open the system screen.
         parseTimerSeconds(t)?.let { seconds ->
             val ok = MediaLocal.openTimer(context, seconds)
@@ -362,6 +367,56 @@ object MediaSearch {
         ) {
             return MediaSearchResult(
                 "Here are the phone controls.",
+                listOf(MediaLocal.togglesCard(context))
+            )
+        }
+        return null
+    }
+
+    // The volume asks. Null when the text is not one — the caller falls
+    // through to timers, settings and the controls panel.
+    private fun volumeResult(context: Context, t: String): MediaSearchResult? {
+        val percent = Regex("(\\d{1,3})\\s*(%|percent)").find(t)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { "volume" in t || "sound" in t || "audio" in t }
+        if (percent != null) {
+            return if (MediaLocal.setVolumePercent(context, percent)) {
+                MediaSearchResult("Volume set to ${MediaLocal.volumePercent(context)}%.", emptyList())
+            } else {
+                MediaSearchResult("I couldn't change the volume.", emptyList())
+            }
+        }
+        val mute = Regex("\\b(mute|silence|silence it)\\b").containsMatchIn(t) &&
+            ("volume" in t || "sound" in t || "it" in t || "music" in t)
+        val unmute = Regex("\\bunmute\\b").containsMatchIn(t)
+        if (mute || unmute) {
+            val ok = MediaLocal.setMuted(context, mute)
+            return MediaSearchResult(
+                when {
+                    !ok -> "I couldn't change the volume."
+                    mute -> "Sound muted."
+                    else -> "Sound back on."
+                },
+                emptyList()
+            )
+        }
+        val up = Regex("\\b(volume up|turn.*up|louder|raise.*volume|increase.*volume|more volume)\\b")
+            .containsMatchIn(t) && ("volume" in t || "louder" in t)
+        val down = Regex("\\b(volume down|turn.*down|lower.*volume|softer|quieter|decrease.*volume|reduce.*volume)\\b")
+            .containsMatchIn(t) && ("volume" in t || "softer" in t || "quieter" in t)
+        if (up || down) {
+            val nowPercent = MediaLocal.adjustVolume(context, up)
+            return MediaSearchResult(
+                if (nowPercent >= 0) "Volume ${if (up) "up" else "down"} — now at $nowPercent%."
+                else "I couldn't change the volume.",
+                emptyList()
+            )
+        }
+        // A bare "volume" with no direction is a controls ask, not an error:
+        // the panel answers it with the slider.
+        if ("volume" in t) {
+            return MediaSearchResult(
+                "Here's the volume controls.",
                 listOf(MediaLocal.togglesCard(context))
             )
         }

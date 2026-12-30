@@ -331,6 +331,13 @@
             android:label="Preview"
             android:launchMode="singleTop" />
 
+        <!-- The media system's book reader: an EPUB opened from its chat
+             card, read chapter by chapter. -->
+        <activity
+            android:name=".features.media.EbookReaderActivity"
+            android:exported="false"
+            android:label="Reader" />
+
         <activity-alias
             android:name=".features.AiLauncherAlias"
             android:targetActivity=".features.AiActivity"

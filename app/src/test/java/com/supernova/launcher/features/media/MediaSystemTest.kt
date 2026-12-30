@@ -89,6 +89,10 @@ class MediaSystemTest {
         assertTrue(MediaSearch.looksMedia("set a timer for 10 minutes"))
         assertTrue(MediaSearch.looksMedia("recipe for pancakes"))
         assertTrue(MediaSearch.looksMedia("download the book by Andy Weir"))
+        assertTrue(MediaSearch.looksMedia("lower the volume"))
+        assertTrue(MediaSearch.looksMedia("volume up please"))
+        assertTrue(MediaSearch.looksMedia("set the volume to 50%"))
+        assertTrue(MediaSearch.looksMedia("mute the sound"))
     }
 
     @Test

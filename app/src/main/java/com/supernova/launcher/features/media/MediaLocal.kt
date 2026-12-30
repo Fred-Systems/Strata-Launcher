@@ -111,6 +111,58 @@ object MediaLocal {
         }.getOrDefault(false)
     }
 
+    // -- Volume (AudioManager, no permission needed) -----------------------------------
+
+    private fun audioManager(context: Context): android.media.AudioManager? =
+        context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+
+    fun volumeStream(context: Context): Int =
+        audioManager(context)?.let { it.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) } ?: 0
+
+    fun volumeMax(context: Context): Int =
+        audioManager(context)?.let { it.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) }
+            ?: 0
+
+    // The current media volume as a percentage, for sliders and answers.
+    fun volumePercent(context: Context): Int {
+        val max = volumeMax(context)
+        if (max <= 0) return 0
+        return (volumeStream(context) * 100 / max).coerceIn(0, 100)
+    }
+
+    fun setVolumePercent(context: Context, percent: Int): Boolean = runCatching {
+        val manager = audioManager(context) ?: return@runCatching false
+        val max = manager.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+        if (max <= 0) return@runCatching false
+        val target = (percent.coerceIn(0, 100) * max + 50) / 100
+        manager.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0)
+        true
+    }.getOrDefault(false)
+
+    // One step up or down through the system's own volume UI (the panel the
+    // hardware keys show), so the change is visible as it happens. Returns
+    // the new percentage, or -1 when the phone refused.
+    fun adjustVolume(context: Context, up: Boolean): Int = runCatching {
+        val manager = audioManager(context) ?: return@runCatching -1
+        manager.adjustStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC,
+            if (up) android.media.AudioManager.ADJUST_RAISE
+            else android.media.AudioManager.ADJUST_LOWER,
+            android.media.AudioManager.FLAG_SHOW_UI
+        )
+        volumePercent(context)
+    }.getOrDefault(-1)
+
+    fun setMuted(context: Context, muted: Boolean): Boolean = runCatching {
+        val manager = audioManager(context) ?: return@runCatching false
+        manager.setStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC,
+            if (muted) 0 else volumeMax(context).coerceAtLeast(1),
+            android.media.AudioManager.FLAG_SHOW_UI
+        )
+        true
+    }.getOrDefault(false)
+
     // -- Brightness ---------------------------------------------------------------------
 
     fun canWriteSettings(context: Context): Boolean =
@@ -157,6 +209,13 @@ object MediaLocal {
                     .put("needsGrant", !canChangeDnd(context))
             )
         }
+        toggles.put(
+            JSONObject()
+                .put("kind", "volume")
+                .put("label", "Volume")
+                .put("value", volumePercent(context))
+                .put("max", 100)
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             toggles.put(
                 JSONObject()

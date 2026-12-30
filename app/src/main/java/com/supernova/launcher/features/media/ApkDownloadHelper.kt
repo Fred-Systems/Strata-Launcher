@@ -78,6 +78,11 @@ class ApkDownloadHelper(private val context: Context) {
             .setTitle(safeName)
             .setDescription("Downloading APK…")
             .setMimeType("application/vnd.android.package-archive")
+            // Release hosts (GitHub included) refuse bare download agents.
+            .addRequestHeader(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+            )
             .setNotificationVisibility(
                 DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
             )

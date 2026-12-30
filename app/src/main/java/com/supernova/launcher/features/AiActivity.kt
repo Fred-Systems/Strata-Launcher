@@ -151,8 +151,18 @@ class AiActivity : AppCompatActivity() {
         val playButton: TextView,
         val wave: MediaWaveView,
         val seek: android.widget.SeekBar?,
-        val positionLabel: TextView?
+        val positionLabel: TextView?,
+        val errorLabel: TextView? = null
     )
+
+    // The video card's fullscreen state: entering fills the width in
+    // landscape with the system bars hidden; leaving restores both.
+    private var videoIsFullscreen: Boolean = false
+    private var videoPrevOrientation: Int =
+        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var videoPlayerViewRef: PlayerView? = null
+    private var videoFullscreenButton: TextView? = null
+    private var videoErrorLabel: TextView? = null
     private val contactsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* the card's own retry button re-runs the search */ }
@@ -390,6 +400,8 @@ class AiActivity : AppCompatActivity() {
     override fun onPause() {
         resumed = false
         AiEngine.chatVisible = false
+        // A video left fullscreen must not strand the whole screen sideways.
+        if (videoIsFullscreen) exitVideoFullscreen()
         super.onPause()
     }
 
@@ -1696,6 +1708,18 @@ class AiActivity : AppCompatActivity() {
         return listOf(".png", ".jpg", ".jpeg", ".gif", ".webp").any { path.endsWith(it) }
     }
 
+    // Inline markdown tokens for styledText, longest-first by alternation:
+    // code spans swallow their markers, then links, then emphasis.
+    private val inlineMarkdown = Regex(
+        "(?<code>`[^`\\n]+`)" +
+            "|(?<bolditalic>\\*\\*\\*.+?\\*\\*\\*)" +
+            "|(?<bold>\\*\\*.+?\\*\\*|__.+?__)" +
+            "|(?<strike>~~.+?~~)" +
+            "|(?<italic>\\*[^*\\n]+?\\*|_[^_\\n]+?_)" +
+            "|(?<link>\\[(?<linklabel>[^\\]]+)\\]\\((?<linkurl>https?://[^)\\s]+)\\))" +
+            "|(?<url>https?://\\S+)"
+    )
+
     // Text with the AI's embedded pictures in place: markdown images and
     // bare image links become pictures; the words around them stay text.
     private val embeddedImage = Regex(
@@ -1976,46 +2000,187 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    // The reply's prose, typeset like prose: **bold**, *italic*, `code`,
+    // ~~strike~~, [links](url) that open, # headings that grow, bullets
+    // and numbered lists that line up, and a little air between paragraphs.
+    // One tokenizer pass per line keeps every span honest (a bold marker
+    // inside code stays code), and unmatched markers print as written.
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "MagicNumber")
     private fun styledText(body: String): TextView = TextView(this).apply {
         textSize = 15f
         setTextColor(android.graphics.Color.WHITE)
-        setLineSpacing(0f, 1.2f)
-        // **bold** spans and # headings, kept simple and readable.
+        setLineSpacing(0f, 1.25f)
         val spans = android.text.SpannableStringBuilder()
-        body.lineSequence().forEachIndexed { lineIndex, rawLine ->
-            val line = rawLine.removePrefix("### ").removePrefix("## ").removePrefix("# ")
-            val heading = line != rawLine
-            val start = spans.length
-            var rest = line
-            while (true) {
-                val open = rest.indexOf("**")
-                if (open < 0) { spans.append(rest); break }
-                val close = rest.indexOf("**", open + 2)
-                if (close < 0) { spans.append(rest); break }
-                spans.append(rest.substring(0, open))
-                val boldStart = spans.length
-                spans.append(rest.substring(open + 2, close))
-                spans.setSpan(
-                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                    boldStart, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                rest = rest.substring(close + 2)
-            }
-            if (heading) {
-                spans.setSpan(
-                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                    start, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                spans.setSpan(
-                    android.text.style.RelativeSizeSpan(1.15f),
-                    start, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-            }
-            if (lineIndex < body.lineSequence().count() - 1) spans.append("\n")
+        val lines = body.lines()
+        lines.forEachIndexed { index, rawLine ->
+            if (index > 0) spans.append("\n")
+            appendStyledLine(spans, rawLine)
         }
         text = spans
         setTextIsSelectable(true)
+        movementMethod = android.text.method.LinkMovementMethod.getInstance()
     }
+
+    @Suppress("MagicNumber", "CyclomaticComplexMethod", "ReturnCount")
+    private fun appendStyledLine(spans: android.text.SpannableStringBuilder, rawLine: String) {
+        val trimmed = rawLine.trimStart()
+        val indent = rawLine.length - trimmed.length
+        val heading = Regex("^(#{1,6})\\s+(.*)$").find(trimmed)
+        if (heading != null) {
+            val level = heading.groupValues[1].length
+            val start = spans.length
+            appendInlineMarkdown(spans, heading.groupValues[2])
+            spans.setSpan(
+                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                start, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            spans.setSpan(
+                android.text.style.RelativeSizeSpan(
+                    when (level) {
+                        1 -> 1.3f
+                        2 -> 1.2f
+                        else -> 1.12f
+                    }
+                ),
+                start, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            return
+        }
+        if (Regex("^([-*_])(\\s*\\1){2,}\\s*$").matches(trimmed)) {
+            spans.append("─".repeat(24))
+            return
+        }
+        val bullet = Regex("^[-*+]\\s+(.*)$").find(trimmed)
+        if (bullet != null) {
+            repeat((indent / 2).coerceAtMost(4)) { spans.append("  ") }
+            spans.append("•  ")
+            appendInlineMarkdown(spans, bullet.groupValues[1])
+            return
+        }
+        val numbered = Regex("^(\\d+)([.)])\\s+(.*)$").find(trimmed)
+        if (numbered != null) {
+            repeat((indent / 2).coerceAtMost(4)) { spans.append("  ") }
+            val markerStart = spans.length
+            spans.append("${numbered.groupValues[1]}${numbered.groupValues[2]} ")
+            spans.setSpan(
+                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                markerStart, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            appendInlineMarkdown(spans, numbered.groupValues[3])
+            return
+        }
+        if (trimmed.startsWith(">")) {
+            spans.append("  ")
+            val start = spans.length
+            appendInlineMarkdown(spans, trimmed.removePrefix(">").trimStart())
+            spans.setSpan(
+                android.text.style.StyleSpan(android.graphics.Typeface.ITALIC),
+                start, spans.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            return
+        }
+        appendInlineMarkdown(spans, rawLine)
+    }
+
+    // Inline spans in one pass: code, bold-italic, bold, italic, strike,
+    // markdown links and bare URLs. Leftmost-longest by alternation order
+    // (code first, so markers inside backticks stay literal).
+    @Suppress("MagicNumber", "LongMethod", "CyclomaticComplexMethod")
+    private fun appendInlineMarkdown(spans: android.text.SpannableStringBuilder, line: String) {
+        var rest = line
+        while (rest.isNotEmpty()) {
+            val match = inlineMarkdown.find(rest)
+            if (match == null) {
+                spans.append(rest)
+                break
+            }
+            if (match.range.first > 0) spans.append(rest.substring(0, match.range.first))
+            val spanStart = spans.length
+            val flag = android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            when {
+                match.groups["code"] != null -> {
+                    spans.append(match.groups["code"]!!.value.trim('`'))
+                    spans.setSpan(
+                        android.text.style.TypefaceSpan("monospace"), spanStart, spans.length, flag
+                    )
+                    spans.setSpan(
+                        android.text.style.BackgroundColorSpan(0x33000000),
+                        spanStart, spans.length, flag
+                    )
+                }
+                match.groups["linklabel"] != null -> {
+                    val url = match.groups["linkurl"]!!.value
+                    spans.append(match.groups["linklabel"]!!.value)
+                    spans.setSpan(
+                        android.text.style.UnderlineSpan(), spanStart, spans.length, flag
+                    )
+                    spans.setSpan(
+                        android.text.style.ForegroundColorSpan(0xFF8EC5FF.toInt()),
+                        spanStart, spans.length, flag
+                    )
+                    spans.setSpan(linkSpan(url), spanStart, spans.length, flag)
+                }
+                match.groups["url"] != null -> {
+                    val url = match.groups["url"]!!.value.trimEnd('.', ',', ')', ':', ';', '!')
+                    val trailing = match.groups["url"]!!.value.length - url.length
+                    spans.append(url)
+                    spans.setSpan(
+                        android.text.style.ForegroundColorSpan(0xFF8EC5FF.toInt()),
+                        spanStart, spans.length, flag
+                    )
+                    spans.setSpan(linkSpan(url), spanStart, spans.length, flag)
+                    if (trailing > 0) {
+                        spans.append(
+                            match.groups["url"]!!.value.substring(url.length)
+                        )
+                    }
+                }
+                match.groups["bolditalic"] != null -> {
+                    spans.append(match.groups["bolditalic"]!!.value.trim('*'))
+                    spans.setSpan(
+                        android.text.style.StyleSpan(android.graphics.Typeface.BOLD_ITALIC),
+                        spanStart, spans.length, flag
+                    )
+                }
+                match.groups["bold"] != null -> {
+                    val inner = match.groups["bold"]!!.value
+                        .removeSurrounding("**").removeSurrounding("__")
+                    spans.append(inner)
+                    spans.setSpan(
+                        android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                        spanStart, spans.length, flag
+                    )
+                }
+                match.groups["strike"] != null -> {
+                    spans.append(match.groups["strike"]!!.value.trim('~'))
+                    spans.setSpan(
+                        android.text.style.StrikethroughSpan(), spanStart, spans.length, flag
+                    )
+                }
+                match.groups["italic"] != null -> {
+                    val inner = match.groups["italic"]!!.value
+                        .removeSurrounding("*").removeSurrounding("_")
+                    spans.append(inner)
+                    spans.setSpan(
+                        android.text.style.StyleSpan(android.graphics.Typeface.ITALIC),
+                        spanStart, spans.length, flag
+                    )
+                }
+                else -> spans.append(match.value)
+            }
+            rest = rest.substring(match.range.last + 1)
+        }
+    }
+
+    // A tappable link span: opens the URL in the browser.
+    private fun linkSpan(url: String): android.text.style.ClickableSpan =
+        object : android.text.style.ClickableSpan() {
+            override fun onClick(widget: View) {
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }
+            }
+        }
 
     private fun copyText(value: String) {
         val clipboard = getSystemService(android.content.ClipboardManager::class.java)
@@ -3167,9 +3332,7 @@ class AiActivity : AppCompatActivity() {
             MediaCard.TYPE_AUDIO -> addAudioCard(content, card)
             MediaCard.TYPE_VIDEO -> addVideoCard(content, card)
             MediaCard.TYPE_APK -> addApkCard(content, card)
-            MediaCard.TYPE_EBOOK -> addDownloadOnlyCard(
-                content, card, "Download EPUB", Environment.DIRECTORY_DOWNLOADS
-            )
+            MediaCard.TYPE_EBOOK -> addEbookCard(content, card)
             MediaCard.TYPE_WALLPAPER -> addWallpaperCard(content, card)
             MediaCard.TYPE_SYSTEM_CONTROL -> addSystemControlCard(content, card)
             MediaCard.TYPE_LOCAL_FINDER -> addLocalFinderCard(content, card)
@@ -3180,7 +3343,7 @@ class AiActivity : AppCompatActivity() {
 
     // The shell every card starts from: a rounded column with the
     // artwork-and-title header on top (artwork optional).
-    @Suppress("NestedBlockDepth", "MagicNumber")
+    @Suppress("NestedBlockDepth", "MagicNumber", "CyclomaticComplexMethod")
     private fun mediaCardShell(card: MediaCard, artworkPx: Int): LinearLayout {
         val cardView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3195,20 +3358,44 @@ class AiActivity : AppCompatActivity() {
         }
         if (card.title.isNotBlank() || card.subtitle.isNotBlank()) {
             val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            if (card.artworkUrl.isNotBlank() && artworkPx > 0) {
+            val isApk = card.mediaType == MediaCard.TYPE_APK
+            val installedIcon = if (isApk) installedAppIconBitmap(card.packageName) else null
+            if (artworkPx > 0 && (card.artworkUrl.isNotBlank() || isApk)) {
                 val art = ImageView(this).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     setBackgroundResource(R.drawable.bg_nova_chip)
+                    // Rounded artwork tile, clipped by its own outline.
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(
+                            view: View, outline: android.graphics.Outline
+                        ) {
+                            val radius = NovaUi.dp(this@AiActivity, 12).toFloat()
+                            outline.setRoundRect(0, 0, view.width, view.height, radius)
+                        }
+                    }
                     layoutParams = LinearLayout.LayoutParams(
                         NovaUi.dp(this@AiActivity, artworkPx), NovaUi.dp(this@AiActivity, artworkPx)
-                    ).apply { rightMargin = NovaUi.dp(this@AiActivity, 8) }
+                    ).apply { rightMargin = NovaUi.dp(this@AiActivity, 10) }
                 }
-                loadMediaArtwork(card.artworkUrl, art)
+                // An apk card always shows its icon: the installed app's own
+                // when it is on the phone, else the fetched artwork, else a
+                // monogram tile (GitHub releases publish no icon URL).
+                if (installedIcon != null) {
+                    art.setImageBitmap(installedIcon)
+                } else if (isApk) {
+                    art.setImageBitmap(monogramBitmap(card.title))
+                    card.artworkUrl.takeIf { it.isNotBlank() }?.let { loadMediaArtwork(it, art) }
+                } else {
+                    loadMediaArtwork(card.artworkUrl, art)
+                }
                 header.addView(art)
             }
             val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             if (card.title.isNotBlank()) {
-                texts.addView(NovaUi.body(this, card.title, 13.5f, NovaUi.primaryText(this)))
+                texts.addView(NovaUi.body(this, card.title, 15f, NovaUi.primaryText(this)).apply {
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                })
             }
             if (card.subtitle.isNotBlank()) {
                 texts.addView(NovaUi.body(this, card.subtitle, 12f, NovaUi.secondaryText(this)))
@@ -3219,6 +3406,47 @@ class AiActivity : AppCompatActivity() {
             cardView.addView(header)
         }
         return cardView
+    }
+
+    // The installed app's own icon as a bitmap, for an apk card whose app is
+    // already on the phone. Null when it is not installed.
+    private fun installedAppIconBitmap(packageName: String): Bitmap? {
+        if (packageName.isBlank()) return null
+        return runCatching {
+            val drawable = packageManager.getApplicationIcon(packageName)
+            val size = NovaUi.dp(this, 96).coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            bitmap
+        }.getOrNull()
+    }
+
+    // A monogram tile for an app with no icon to show: the title's first
+    // letter on a colour picked from its name (the same idea as the apps
+    // area's letter tiles), so an apk card always carries an icon.
+    @Suppress("MagicNumber")
+    private fun monogramBitmap(title: String): Bitmap {
+        val size = 144
+        val palette = intArrayOf(
+            0xFF3E6AE1.toInt(), 0xFF1F9D66.toInt(), 0xFF8A4FE8.toInt(),
+            0xFFD97706.toInt(), 0xFFDB2777.toInt(), 0xFF0891B2.toInt()
+        )
+        val color = palette[(title.hashCode() and 0x7FFFFFFF) % palette.size]
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+        }
+        canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), paint)
+        paint.color = android.graphics.Color.WHITE
+        paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+        paint.textSize = size * 0.52f
+        paint.textAlign = android.graphics.Paint.Align.CENTER
+        val letter = title.trim().firstOrNull()?.uppercase() ?: "?"
+        canvas.drawText(letter, size / 2f, size / 2f + size * 0.19f, paint)
+        return bitmap
     }
 
     // A card's artwork through the chat's own picture cache and fetch (the
@@ -3247,26 +3475,39 @@ class AiActivity : AppCompatActivity() {
     // scrubbable bar (hidden for live radio), and a Download button. It
     // plays through the chat's one ExoPlayer — starting it pauses whatever
     // played before — and a rebuild rebinds to the player via mediaActiveUrl.
-    @Suppress("MagicNumber", "CyclomaticComplexMethod")
+    @Suppress("MagicNumber", "CyclomaticComplexMethod", "LongMethod")
     private fun addAudioCard(content: LinearLayout, card: MediaCard) {
         val cardView = mediaCardShell(card, artworkPx = 56)
         val wave = MediaWaveView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 26)
-            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 34)
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 8) }
         }
         cardView.addView(wave)
         val controls = NovaUi.row(this).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = NovaUi.dp(this@AiActivity, 4) }
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
         }
         val playing = mediaActiveUrl == card.streamOrDownloadUrl && isPlayerPlaying()
-        val positionLabel = NovaUi.body(this, "", 11f, NovaUi.secondaryText(this))
+        val positionLabel = NovaUi.body(this, "", 11.5f, NovaUi.secondaryText(this))
+        val errorLabel = NovaUi.body(this, "", 11.5f, NovaUi.secondaryText(this)).apply {
+            visibility = View.GONE
+        }
         var seekBar: android.widget.SeekBar? = null
         if (!card.isLiveStream && card.streamOrDownloadUrl.isNotBlank()) {
             seekBar = android.widget.SeekBar(this).apply {
                 max = 1000
+                // A light thumb and track on the card's dark plate, so the
+                // bar reads as part of the player instead of a system widget.
+                runCatching {
+                    val tint = android.content.res.ColorStateList.valueOf(
+                        android.graphics.Color.WHITE
+                    )
+                    progressTintList = tint
+                    thumbTintList = tint
+                }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 )
@@ -3275,7 +3516,7 @@ class AiActivity : AppCompatActivity() {
                         bar: android.widget.SeekBar, progress: Int, fromUser: Boolean
                     ) {
                         if (fromUser && mediaActiveUrl == card.streamOrDownloadUrl) {
-                            exoPlayer?.seekTo((durationMs() * progress / 1000).toLong())
+                            exoPlayer?.seekTo(durationMs() * progress / 1000)
                         }
                     }
                     override fun onStartTrackingTouch(bar: android.widget.SeekBar) = Unit
@@ -3286,8 +3527,16 @@ class AiActivity : AppCompatActivity() {
         // Created empty, then wired: the handler needs the button itself,
         // which a lambda inside its own initializer cannot name.
         val playButton = NovaUi.smallButton(this, if (playing) "Pause" else "Play") {}
+        playButton.apply {
+            textSize = 15f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(
+                NovaUi.dp(this@AiActivity, 26), NovaUi.dp(this@AiActivity, 10),
+                NovaUi.dp(this@AiActivity, 26), NovaUi.dp(this@AiActivity, 10)
+            )
+        }
         playButton.setOnClickListener {
-            toggleAudioPlayback(card, playButton, wave, seekBar, positionLabel)
+            toggleAudioPlayback(card, playButton, wave, seekBar, positionLabel, errorLabel)
         }
         controls.addView(playButton)
         if (!card.isLiveStream && card.streamOrDownloadUrl.isNotBlank()) {
@@ -3297,6 +3546,7 @@ class AiActivity : AppCompatActivity() {
         cardView.addView(controls)
         cardView.addView(positionLabel)
         seekBar?.let { cardView.addView(it) }
+        cardView.addView(errorLabel)
         if (!card.isLiveStream && card.streamOrDownloadUrl.isNotBlank()) {
             val actions = NovaUi.row(this)
             actions.addView(NovaUi.smallButton(this, "Download") { downloadMediaCard(card) })
@@ -3305,7 +3555,7 @@ class AiActivity : AppCompatActivity() {
         content.addView(cardView)
         // A rebuild while this card plays: rebind the poller to its views.
         if (mediaActiveUrl == card.streamOrDownloadUrl && isPlayerPlaying()) {
-            activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel)
+            activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel, errorLabel)
             wave.active = true
             startMediaPoller()
         }
@@ -3318,16 +3568,22 @@ class AiActivity : AppCompatActivity() {
 
     // Play/pause for an audio card: starting a new URL stops the old card's
     // views (its wave settles, its button says Play) before the player moves.
+    @Suppress("LongParameterList")
     private fun toggleAudioPlayback(
         card: MediaCard,
         playButton: TextView,
         wave: MediaWaveView,
         seekBar: android.widget.SeekBar?,
-        positionLabel: TextView
+        positionLabel: TextView,
+        errorLabel: TextView? = null
     ) {
         val url = card.streamOrDownloadUrl
         if (url.isBlank()) return
-        if (mediaActiveUrl == url && exoPlayer != null) {
+        // Same URL, live player: pause/resume. Same URL but the player fell
+        // to IDLE (it errored or ended): fall through and set the item fresh.
+        if (mediaActiveUrl == url && exoPlayer != null &&
+            exoPlayer?.playbackState != Player.STATE_IDLE
+        ) {
             if (exoPlayer?.isPlaying == true) {
                 exoPlayer?.pause()
                 playButton.text = "Play"
@@ -3337,10 +3593,12 @@ class AiActivity : AppCompatActivity() {
                 exoPlayer?.play()
                 playButton.text = "Pause"
                 wave.active = true
+                errorLabel?.visibility = View.GONE
                 // Re-point the poller at THESE views: a rebuild while the
                 // player sat paused left activeAudioUi on views that are
                 // gone, and the bar would have followed ghosts.
-                activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel)
+                activeAudioUi =
+                    AudioCardUi(playButton, wave, seekBar, positionLabel, errorLabel)
                 startMediaPoller()
             }
             return
@@ -3352,12 +3610,13 @@ class AiActivity : AppCompatActivity() {
         }
         val player = ensurePlayer()
         mediaActiveUrl = url
+        errorLabel?.visibility = View.GONE
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         player.play()
         playButton.text = "Pause"
         wave.active = true
-        activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel)
+        activeAudioUi = AudioCardUi(playButton, wave, seekBar, positionLabel, errorLabel)
         startMediaPoller()
     }
 
@@ -3367,9 +3626,32 @@ class AiActivity : AppCompatActivity() {
         player.seekTo(target)
     }
 
-    // The chat's one player, created on first use.
+    // The chat's one player, created on first use. Its error listener is the
+    // difference between a dead button and an answer: a stream that will
+    // not play (a signed URL gone stale, an undecodable codec) resets the
+    // card's controls, says so on the card, and clears the active URL so
+    // the next tap starts the media item fresh instead of resuming a corpse.
     private fun ensurePlayer(): ExoPlayer = exoPlayer ?: ExoPlayer.Builder(this).build().also {
         exoPlayer = it
+        it.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                mediaActiveUrl = null
+                activeAudioUi?.let { ui ->
+                    ui.playButton.text = "Play"
+                    ui.wave.active = false
+                    ui.errorLabel?.apply {
+                        text = "Couldn't play this one. Check your connection, or use Download below."
+                        visibility = View.VISIBLE
+                    }
+                }
+                videoErrorLabel?.apply {
+                    text = "This video couldn't play here. Download it below, or open it in your browser."
+                    visibility = View.VISIBLE
+                }
+                stopMediaPoller()
+                toast("Couldn't play that media.")
+            }
+        })
     }
 
     // While a card plays, its bar and time follow the player; the poller
@@ -3425,8 +3707,10 @@ class AiActivity : AppCompatActivity() {
     }
 
     // A video card: the chat's one player drives a compact PlayerView (its
-    // own controls give play/pause, scrubbing and fullscreen), and a
-    // Download button saves the file. Starting it stands the audio card down.
+    // own controls give play/pause and scrubbing), with a Fullscreen button
+    // (and the controller's own) for landscape immersive playback, a Rotate
+    // button that turns the screen sideways, Download, and an Open fallback
+    // when the codec defeats the player. Starting it stands the audio card down.
     @Suppress("MagicNumber")
     private fun addVideoCard(content: LinearLayout, card: MediaCard) {
         val cardView = mediaCardShell(card, artworkPx = 0)
@@ -3447,16 +3731,110 @@ class AiActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 200)
             ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
         }
+        videoPlayerViewRef = playerView
         val player = ensurePlayer()
         mediaActiveUrl = url
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         playerView.setPlayer(player)
+        playerView.setFullscreenButtonClickListener(
+            object : PlayerView.FullscreenButtonClickListener {
+                override fun onFullscreenButtonClick(wasFullscreen: Boolean) {
+                    toggleVideoFullscreen()
+                }
+            }
+        )
+        playerView.setFullscreenButtonState(videoIsFullscreen)
         cardView.addView(playerView)
+        val errorLabel = NovaUi.body(this, "", 11.5f, NovaUi.secondaryText(this)).apply {
+            visibility = View.GONE
+        }
+        videoErrorLabel = errorLabel
+        cardView.addView(errorLabel)
         val actions = NovaUi.row(this)
+        val fullscreenButton = NovaUi.smallButton(
+            this, if (videoIsFullscreen) "Exit fullscreen" else "Fullscreen"
+        ) { toggleVideoFullscreen() }
+        videoFullscreenButton = fullscreenButton
+        actions.addView(fullscreenButton)
+        actions.addView(
+            NovaUi.smallButton(this, "Rotate") { toggleVideoRotation() }
+        )
         actions.addView(NovaUi.smallButton(this, "Download") { downloadMediaCard(card) })
+        actions.addView(
+            NovaUi.smallButton(this, "Open") {
+                runCatching {
+                    startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            }
+        )
         cardView.addView(actions)
         content.addView(cardView)
+    }
+
+    // Fullscreen: landscape with the system bars hidden and the player
+    // grown to fill the width (16:9 of the long side). Exiting restores the
+    // orientation the screen had and the compact height.
+    @Suppress("MagicNumber")
+    private fun toggleVideoFullscreen() {
+        val playerView = videoPlayerViewRef ?: return
+        if (videoIsFullscreen) {
+            exitVideoFullscreen()
+            return
+        }
+        videoPrevOrientation = requestedOrientation
+        requestedOrientation =
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        runCatching {
+            val controller = androidx.core.view.WindowCompat.getInsetsController(
+                window, window.decorView
+            )
+            controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+        val metrics = resources.displayMetrics
+        val longSide = maxOf(metrics.widthPixels, metrics.heightPixels)
+        playerView.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, (longSide * 9f / 16f).toInt()
+        )
+        videoIsFullscreen = true
+        videoFullscreenButton?.text = "Exit fullscreen"
+        playerView.setFullscreenButtonState(true)
+    }
+
+    @Suppress("MagicNumber")
+    private fun exitVideoFullscreen() {
+        requestedOrientation = videoPrevOrientation
+        runCatching {
+            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                .show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+        videoPlayerViewRef?.let { playerView ->
+            playerView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this, 200)
+            )
+        }
+        videoIsFullscreen = false
+        videoFullscreenButton?.text = "Fullscreen"
+        videoPlayerViewRef?.setFullscreenButtonState(false)
+    }
+
+    // The sideways button: landscape/sensor for watching, portrait for
+    // reading the chat again. It only turns the screen; fullscreen state
+    // (bars, player size) is untouched.
+    private fun toggleVideoRotation() {
+        val landscape =
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val portrait = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val next = if (requestedOrientation == portrait) landscape else portrait
+        requestedOrientation = next
+        toast(
+            if (next == portrait) "Portrait." else "Turned sideways — rotate the phone or tap Rotate."
+        )
     }
 
     // A card's file into the public folder its kind belongs in (podcasts,
@@ -3475,26 +3853,52 @@ class AiActivity : AppCompatActivity() {
             val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val request = DownloadManager.Request(Uri.parse(url))
                 .setTitle(title)
+                .setDescription(title)
                 .setNotificationVisibility(
                     DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                // Hosts that serve browsers refuse DownloadManager's bare
+                // agent outright (403s were the silent download failures);
+                // present the request the way a browser would.
+                .addRequestHeader(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+                )
+                .addRequestHeader("Accept", "*/*")
+                .setAllowedNetworkTypes(
+                    DownloadManager.Request.NETWORK_WIFI or
+                        DownloadManager.Request.NETWORK_MOBILE
                 )
                 .setDestinationInExternalPublicDir(dir, fileName)
             if (mime.isNotBlank()) request.setMimeType(mime)
             manager.enqueue(request)
             true
+        }.onFailure { error ->
+            com.supernova.launcher.Diagnostics.caught("media download", error)
         }.getOrDefault(false)
     }
 
     // The file's name: the URL's own when it has one, the title otherwise,
-    // with the card's extension kept.
+    // with the card's extension kept. Percent-escapes are decoded and any
+    // character a filesystem refuses is folded to an underscore — a title
+    // full of colons and slashes was another silent download failure.
     private fun mediaFileName(card: MediaCard, fallbackExt: String): String {
         val fromUrl = card.streamOrDownloadUrl.substringAfterLast('/').substringBefore('?')
-        val base = fromUrl.ifBlank {
+        val decoded = runCatching { Uri.decode(fromUrl) }.getOrDefault(fromUrl)
+        val rawBase = decoded.ifBlank {
             card.title.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(40)
                 .ifBlank { "strata_media" }
         }
+        val safeBase = rawBase.replace(Regex("[^A-Za-z0-9._-]+"), "_")
+            .trim('_', '.').ifBlank { "strata_media" }
         val ext = card.fileExtension.ifBlank { fallbackExt }
-        return if (base.endsWith(".$ext", ignoreCase = true)) base else "$base.$ext"
+            .lowercase().replace(Regex("[^a-z0-9]"), "")
+        val safeExt = ext.ifBlank { "bin" }
+        return if (safeBase.endsWith(".$safeExt", ignoreCase = true)) {
+            safeBase
+        } else {
+            "$safeBase.$safeExt"
+        }
     }
 
     private fun downloadDirFor(card: MediaCard): String = when (card.mediaType) {
@@ -3590,22 +3994,38 @@ class AiActivity : AppCompatActivity() {
         )
     }
 
-    // An ebook (or any download-only card): its file, and one button.
-    private fun addDownloadOnlyCard(
-        content: LinearLayout,
-        card: MediaCard,
-        buttonLabel: String,
-        dir: String
-    ) {
+    // An ebook card: Read opens the built-in EPUB reader right in the chat
+    // flow; Download EPUB saves the file through the download manager.
+    private fun addEbookCard(content: LinearLayout, card: MediaCard) {
         val cardView = mediaCardShell(card, artworkPx = 48)
         val actions = NovaUi.row(this)
         actions.addView(
-            NovaUi.smallButton(this, buttonLabel) {
+            NovaUi.smallButton(this, "Read") {
+                startActivity(
+                    Intent(this, com.supernova.launcher.features.media.EbookReaderActivity::class.java)
+                        .putExtra(
+                            com.supernova.launcher.features.media.EbookReaderActivity.EXTRA_URL,
+                            card.streamOrDownloadUrl
+                        )
+                        .putExtra(
+                            com.supernova.launcher.features.media.EbookReaderActivity.EXTRA_TITLE,
+                            card.title
+                        )
+                        .putExtra(
+                            com.supernova.launcher.features.media.EbookReaderActivity.EXTRA_AUTHOR,
+                            card.payloadJson.optString("author")
+                        )
+                )
+            }
+        )
+        actions.addView(
+            NovaUi.smallButton(this, "Download EPUB") {
                 val name = mediaFileName(card, card.fileExtension.ifBlank { "epub" })
-                val mime = android.webkit.MimeTypeMap.getSingleton()
-                    .getMimeTypeFromExtension(card.fileExtension.lowercase())
-                    ?: "application/octet-stream"
-                val ok = enqueueMediaDownload(card.streamOrDownloadUrl, name, dir, mime, card.title)
+                val ok = enqueueMediaDownload(
+                    card.streamOrDownloadUrl, name,
+                    Environment.DIRECTORY_DOWNLOADS,
+                    "application/epub+zip", card.title
+                )
                 toast(if (ok) "Downloading $name." else "Could not start the download.")
             }
         )
@@ -3675,17 +4095,223 @@ class AiActivity : AppCompatActivity() {
     }
 
     // The phone's own controls: quick toggles (flashlight, do-not-disturb,
-    // brightness) or one-tap deep links (Wi-Fi, Bluetooth, battery saver,
-    // timer, alarm, apps, navigation), by the card's payload shape.
+    // brightness, volume) or one-tap deep links (Wi-Fi, Bluetooth, battery
+    // saver, timer, alarm, apps, navigation), by the card's payload shape.
+    // A card the assistant itself emitted carries a single "action" instead
+    // (volume_up, open_wifi, quick_toggles…) — rendered by the same rows.
     private fun addSystemControlCard(content: LinearLayout, card: MediaCard) {
         val cardView = mediaCardShell(card, artworkPx = 0)
         val payload = card.payloadJson
-        if (payload.optString("control") == MediaCard.CONTROL_LINKS) {
-            addLinkRows(cardView, payload)
-        } else {
-            addToggleRows(cardView, payload)
+        val action = payload.optString("action").lowercase()
+        when {
+            action.isNotBlank() -> addSystemActionRows(cardView, payload, action)
+            payload.optString("control") == MediaCard.CONTROL_LINKS -> addLinkRows(cardView, payload)
+            else -> addToggleRows(cardView, payload)
         }
         content.addView(cardView)
+    }
+
+    // One working control for the assistant's "action" payloads: volume gets
+    // a slider plus steppers, the toggles their switches, the settings
+    // their screens — and anything unrecognised still lands somewhere real.
+    @Suppress(
+        "MagicNumber", "LongMethod", "CyclomaticComplexMethod", "ComplexCondition",
+        "NestedBlockDepth"
+    )
+    private fun addSystemActionRows(cardView: LinearLayout, payload: JSONObject, action: String) {
+        when (action) {
+            "volume", "volume_up", "volume_down", "volume_set", "mute", "unmute" -> {
+                // Nothing changes at render time: chat rebuilds re-render
+                // every card, so an action applied while drawing would run
+                // again on every refresh. The slider shows the asked-for
+                // level (or the current one) and applies when dragged; the
+                // steppers and Mute apply on tap.
+                val initial = if (payload.has("value")) {
+                    payload.optInt("value", MediaLocal.volumePercent(this)).coerceIn(0, 100)
+                } else {
+                    MediaLocal.volumePercent(this)
+                }
+                val levelLabel = NovaUi.body(
+                    this, "$initial%", 12f, NovaUi.primaryText(this)
+                )
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = NovaUi.dp(this@AiActivity, 4) }
+                }
+                row.addView(
+                    NovaUi.body(this, "Volume", 13f, NovaUi.primaryText(this)),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                val slider = android.widget.SeekBar(this).apply {
+                    max = 100
+                    progress = initial
+                    layoutParams = LinearLayout.LayoutParams(
+                        NovaUi.dp(this@AiActivity, 130), ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    setOnSeekBarChangeListener(object :
+                        android.widget.SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(
+                            bar: android.widget.SeekBar, progress: Int, fromUser: Boolean
+                        ) {
+                            if (fromUser && MediaLocal.setVolumePercent(this@AiActivity, progress)) {
+                                levelLabel.text = "$progress%"
+                            }
+                        }
+                        override fun onStartTrackingTouch(bar: android.widget.SeekBar) = Unit
+                        override fun onStopTrackingTouch(bar: android.widget.SeekBar) = Unit
+                    })
+                }
+                row.addView(slider)
+                row.addView(levelLabel)
+                cardView.addView(row)
+                val steps = NovaUi.row(this)
+                steps.addView(
+                    NovaUi.smallButton(this, "Quieter") {
+                        val now = MediaLocal.adjustVolume(this@AiActivity, up = false)
+                        if (now >= 0) {
+                            slider.progress = now
+                            levelLabel.text = "$now%"
+                        }
+                    }
+                )
+                steps.addView(
+                    NovaUi.smallButton(this, "Louder") {
+                        val now = MediaLocal.adjustVolume(this@AiActivity, up = true)
+                        if (now >= 0) {
+                            slider.progress = now
+                            levelLabel.text = "$now%"
+                        }
+                    }
+                )
+                steps.addView(
+                    NovaUi.smallButton(this, "Mute") {
+                        if (MediaLocal.setMuted(this@AiActivity, muted = true)) {
+                            slider.progress = 0
+                            levelLabel.text = "0%"
+                        }
+                    }
+                )
+                cardView.addView(steps)
+            }
+            "flashlight_on", "flashlight_off" -> {
+                val on = action == "flashlight_on"
+                val button = NovaUi.smallButton(
+                    this, if (on) "Turn flashlight on" else "Turn flashlight off"
+                ) {
+                    toast(
+                        if (MediaLocal.setTorch(this@AiActivity, on)) {
+                            if (on) "Flashlight is on." else "Flashlight is off."
+                        } else {
+                            "The flashlight is busy in another app."
+                        }
+                    )
+                }
+                cardView.addView(button)
+            }
+            "dnd_on", "dnd_off" -> {
+                if (!MediaLocal.canChangeDnd(this)) {
+                    cardView.addView(
+                        NovaUi.smallButton(this, "Allow Do-not-disturb access") {
+                            openSystemScreen("android.settings.notification.zen")
+                        }
+                    )
+                } else {
+                    val on = action == "dnd_on"
+                    cardView.addView(
+                        NovaUi.smallButton(
+                            this, if (on) "Turn Do-not-disturb on" else "Turn Do-not-disturb off"
+                        ) {
+                            toast(
+                                if (MediaLocal.setDnd(this@AiActivity, on)) {
+                                    if (on) "Do-not-disturb is on." else "Do-not-disturb is off."
+                                } else {
+                                    "Do-not-disturb could not be changed."
+                                }
+                            )
+                        }
+                    )
+                }
+            }
+            "brightness" -> {
+                if (!MediaLocal.canWriteSettings(this)) {
+                    cardView.addView(
+                        NovaUi.smallButton(this, "Allow brightness control") {
+                            openSystemScreen(Settings.ACTION_MANAGE_WRITE_SETTINGS)
+                        }
+                    )
+                } else if (payload.has("value")) {
+                    // Applied on tap, not at render (rebuilds re-render cards).
+                    val target = payload.optInt("value", 50).coerceIn(0, 100)
+                    cardView.addView(
+                        NovaUi.smallButton(this, "Set brightness to $target%") {
+                            toast(
+                                if (MediaLocal.setBrightness(
+                                        this@AiActivity, target * 255 / 100
+                                    )
+                                ) {
+                                    "Brightness set to $target%."
+                                } else {
+                                    "Brightness could not be changed."
+                                }
+                            )
+                        }
+                    )
+                } else {
+                    addToggleRows(cardView, MediaLocal.togglesCard(this).payloadJson)
+                }
+            }
+            "open_wifi" -> cardView.addView(
+                NovaUi.smallButton(this, "Open Wi-Fi settings") {
+                    openSystemScreen(Settings.ACTION_WIFI_SETTINGS)
+                }
+            )
+            "open_bluetooth" -> cardView.addView(
+                NovaUi.smallButton(this, "Open Bluetooth settings") {
+                    openSystemScreen(Settings.ACTION_BLUETOOTH_SETTINGS)
+                }
+            )
+            "open_battery" -> cardView.addView(
+                NovaUi.smallButton(this, "Open battery settings") {
+                    openSystemScreen(Settings.ACTION_BATTERY_SAVER_SETTINGS)
+                }
+            )
+            "quick_toggles" -> addToggleRows(cardView, MediaLocal.togglesCard(this).payloadJson)
+            else -> {
+                // An action this build does not know by name: land on the
+                // closest real control instead of a dead card.
+                val guessed = when {
+                    "volume" in action || "sound" in action || "audio" in action ->
+                        MediaLocal.togglesCard(this).payloadJson
+                    "wifi" in action || "wi-fi" in action ->
+                        JSONObject().put("control", MediaCard.CONTROL_LINKS)
+                            .put("links", org.json.JSONArray().put(
+                                MediaLocal.settingsLink("Wi-Fi", Settings.ACTION_WIFI_SETTINGS)
+                            ))
+                    "bluetooth" in action ->
+                        JSONObject().put("control", MediaCard.CONTROL_LINKS)
+                            .put("links", org.json.JSONArray().put(
+                                MediaLocal.settingsLink("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS)
+                            ))
+                    else -> null
+                }
+                if (guessed != null &&
+                    guessed.optString("control") == MediaCard.CONTROL_LINKS
+                ) {
+                    addLinkRows(cardView, guessed)
+                } else if (guessed != null) {
+                    addToggleRows(cardView, guessed)
+                } else {
+                    cardView.addView(
+                        NovaUi.smallButton(this, "Open Android Settings") {
+                            openSystemScreen(Settings.ACTION_SETTINGS)
+                        }
+                    )
+                }
+            }
+        }
     }
 
     @Suppress("MagicNumber", "LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
@@ -3745,6 +4371,31 @@ class AiActivity : AppCompatActivity() {
                         }
                         row.addView(button)
                     }
+                }
+                "volume" -> {
+                    val level = toggle.optInt("value", MediaLocal.volumePercent(this))
+                        .coerceIn(0, 100)
+                    val bar = android.widget.SeekBar(this).apply {
+                        max = 100
+                        progress = level
+                        layoutParams = LinearLayout.LayoutParams(
+                            NovaUi.dp(this@AiActivity, 140),
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                        setOnSeekBarChangeListener(object :
+                            android.widget.SeekBar.OnSeekBarChangeListener {
+                            override fun onProgressChanged(
+                                bar: android.widget.SeekBar, progress: Int, fromUser: Boolean
+                            ) {
+                                if (fromUser) {
+                                    MediaLocal.setVolumePercent(this@AiActivity, progress)
+                                }
+                            }
+                            override fun onStartTrackingTouch(bar: android.widget.SeekBar) = Unit
+                            override fun onStopTrackingTouch(bar: android.widget.SeekBar) = Unit
+                        })
+                    }
+                    row.addView(bar)
                 }
                 "brightness" -> {
                     if (toggle.optBoolean("needsGrant")) {

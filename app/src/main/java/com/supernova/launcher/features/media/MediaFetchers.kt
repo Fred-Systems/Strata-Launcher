@@ -19,7 +19,7 @@ import java.net.URLEncoder
 @Suppress(
     "TooManyFunctions", "MagicNumber", "ReturnCount",
     "LoopWithTooManyJumpStatements", "CyclomaticComplexMethod", "ComplexCondition",
-    "NestedBlockDepth"
+    "NestedBlockDepth", "LargeClass"
 )
 object MediaFetchers {
 
@@ -207,16 +207,68 @@ object MediaFetchers {
                 val track = data.optJSONObject(i) ?: continue
                 val id = track.optString("id")
                 if (id.isBlank()) continue
-                val artwork = track.optString("artwork")
+                // The stream endpoint answers with two redirects ending at a
+                // signed direct file URL. Resolving it here means playback
+                // and DownloadManager both start from the real file instead
+                // of depending on redirect handling (which is where music
+                // playback kept dying on the phone).
+                val streamUrl = resolveRedirects(
+                    "https://$host/v1/tracks/$id/stream?app_name=StrataLauncher"
+                )
                 return TrackHit(
                     title = track.optString("title").ifBlank { query },
-                    artist = track.optJSONObject("artist")?.optString("name").orEmpty(),
-                    streamUrl = "https://$host/v1/tracks/$id/stream?app_name=StrataLauncher",
-                    artworkUrl = if (artwork.startsWith("http")) artwork else ""
+                    artist = audiusArtist(track),
+                    streamUrl = streamUrl,
+                    artworkUrl = audiusArtwork(track)
                 )
             }
         }
         return null
+    }
+
+    private fun audiusArtist(track: JSONObject): String =
+        track.optJSONObject("user")?.optString("name").orEmpty()
+            .ifBlank { track.optJSONObject("artist")?.optString("name").orEmpty() }
+
+    // Audius artwork is an object of sizes; older responses carried a plain
+    // string. Either way the card wants the 480px cover.
+    private fun audiusArtwork(track: JSONObject): String {
+        val artwork = track.opt("artwork")
+        if (artwork is JSONObject) {
+            val sized = artwork.optString("480x480").ifBlank { artwork.optString("150x150") }
+            if (sized.startsWith("http")) return sized
+        }
+        if (artwork is String && artwork.startsWith("http")) return artwork
+        val cover = track.optString("cover_art_sizes")
+        return if (cover.isNotBlank()) "https://creatornode.audius.co/ipfs/$cover/480x480.jpg" else ""
+    }
+
+    // Follows a redirect chain to its final URL with one small ranged read,
+    // so a card stores the direct file URL. The starting URL is kept when
+    // the chain cannot be followed (the player may still manage).
+    private fun resolveRedirects(startUrl: String): String {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(startUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Range", "bytes=0-1023")
+            }
+            if (connection.responseCode in 200..399) {
+                connection.inputStream.use { it.read(ByteArray(16)) }
+                connection.url.toString()
+            } else {
+                startUrl
+            }
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("media resolve", e)
+            startUrl
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     // Internet Archive audio: search, then the item's own mp3 files.
@@ -246,26 +298,74 @@ object MediaFetchers {
     }
 
     // (display name, download url) of the item's best media file: an mp3
-    // for audio, an h.264 mp4 for video.
+    // for audio, an h.264 mp4 for video. Candidates are scored instead of
+    // taking the first match — the metadata lists originals and derivatives
+    // together, and the first mp4 is often a multi-GB original a phone
+    // cannot stream or finish downloading, while a modest derivative
+    // right below it plays at once.
     private fun archiveFile(identifier: String, audio: Boolean): Pair<String, String>? {
         val text = httpGet("https://archive.org/metadata/$identifier") ?: return null
         val files = json(text)?.optJSONArray("files") ?: return null
-        val wanted = if (audio) listOf("mp3", "vbr mp3", "24bit flac")
-        else listOf("h.264", "mpeg4", "mp4")
-        var fallback: Pair<String, String>? = null
+        var best: Pair<String, String>? = null
+        var bestScore = Int.MIN_VALUE
         for (i in 0 until files.length()) {
             val file = files.optJSONObject(i) ?: continue
             val name = file.optString("name")
             if (name.isBlank()) continue
+            val lowerName = name.lowercase()
             val format = file.optString("format").lowercase()
-            val url = "https://archive.org/download/$identifier/${encodePath(name)}"
-            val matches = wanted.any { format.contains(it) || name.endsWith(".$it") }
-            if (matches) return name to url
-            if (fallback == null && (name.endsWith(".mp3") || name.endsWith(".mp4"))) {
-                fallback = name to url
+            val sizeBytes = file.optLong("size", 0L)
+            val score = if (audio) {
+                archiveAudioScore(lowerName, format, sizeBytes)
+            } else {
+                archiveVideoScore(lowerName, format, sizeBytes)
+            } ?: continue
+            if (score > bestScore) {
+                bestScore = score
+                best = name to "https://archive.org/download/$identifier/${encodePath(name)}"
             }
         }
-        return fallback
+        return best
+    }
+
+    private fun archiveAudioScore(lowerName: String, format: String, sizeBytes: Long): Int? {
+        var score = when {
+            format.contains("mp3") -> 50
+            lowerName.endsWith(".mp3") -> 40
+            format.contains("flac") -> 5
+            else -> return null
+        }
+        // Prefer a phone-sane size: huge masters stream poorly.
+        score += when {
+            sizeBytes in 1..150_000_000L -> 10
+            sizeBytes > 400_000_000L -> -20
+            else -> 0
+        }
+        return score
+    }
+
+    private fun archiveVideoScore(lowerName: String, format: String, sizeBytes: Long): Int? {
+        // Only real mp4 video: h.264/MPEG4 derivatives the phone can decode.
+        // (WebM/ogv originals are left to Wikimedia's own entry.)
+        if (!lowerName.endsWith(".mp4")) return null
+        var score = 40
+        if (format.contains("mpeg4") || format.contains("h.264") || format.contains("h264")) {
+            score += 30
+        }
+        // The 512kb/360p/480p-class derivatives are the streaming sweet spot.
+        score += when {
+            "512kb" in lowerName -> 20
+            "360" in lowerName -> 12
+            "480" in lowerName -> 10
+            else -> 0
+        }
+        score += when {
+            sizeBytes in 1..300_000_000L -> 10
+            sizeBytes > 1_000_000_000L -> -40
+            else -> 0
+        }
+        if ("thumb" in lowerName || "preview" in lowerName) score -= 50
+        return score
     }
 
     private fun archiveArtwork(identifier: String): String =
@@ -410,70 +510,124 @@ object MediaFetchers {
         )
     }
 
+    // SepiaSearch aggregates many instances; its search results carry no
+    // files. The direct file lives on the video's own instance (the host in
+    // the result's url), at /api/v1/videos/<uuid> — asking SepiaSearch for
+    // the detail was the dead end that left PeerTube unplayable.
     private fun peertubeVideo(query: String): MediaCard? {
-        val instance = "sepiasearch.org"
         val text = httpGet(
-            "https://$instance/api/v1/search/videos?search=" + enc(query),
+            "https://sepiasearch.org/api/v1/search/videos?search=" + enc(query) + "&count=5",
             browser = true
         ) ?: return null
         val data = json(text)?.optJSONArray("data") ?: return null
         for (i in 0 until data.length()) {
             val video = data.optJSONObject(i) ?: continue
-            val uuid = video.optString("uuid").ifBlank { video.optString("shortCmd") }
-            if (uuid.isBlank()) continue
+            val pageUrl = video.optString("url")
+            val host = pageUrl.substringAfter("://", "").substringBefore('/')
+            val uuid = video.optString("uuid")
+                .ifBlank { pageUrl.substringAfterLast('/') }
+            if (host.isBlank() || uuid.isBlank()) continue
             val detail = json(
-                httpGet("https://$instance/api/v1/videos/$uuid", browser = true)
-            ) ?: video
-            val files = detail.optJSONArray("files")
-            for (j in 0 until (files?.length() ?: 0)) {
-                val file = files?.optJSONObject(j) ?: continue
-                val playback = file.optString("playbackUrl")
-                if (playback.startsWith("http")) {
-                    return MediaCard(
-                        mediaType = MediaCard.TYPE_VIDEO,
-                        title = detail.optString("name").ifBlank { query },
-                        subtitle = "PeerTube",
-                        artworkUrl = detail.optString("previewPath").let {
-                            if (it.startsWith("http")) it
-                            else "https://$instance$it"
-                        },
-                        streamOrDownloadUrl = playback,
-                        fileExtension = "mp4",
-                        payloadJson = JSONObject().put("source", "PeerTube")
-                    )
-                }
-            }
+                httpGet("https://$host/api/v1/videos/$uuid", browser = true)
+            ) ?: continue
+            val playback = peertubeBestFile(detail) ?: continue
+            return MediaCard(
+                mediaType = MediaCard.TYPE_VIDEO,
+                title = detail.optString("name").ifBlank { video.optString("name", query) },
+                subtitle = "PeerTube",
+                artworkUrl = video.optString("previewUrl")
+                    .ifBlank { video.optString("thumbnailUrl") },
+                streamOrDownloadUrl = playback,
+                fileExtension = "mp4",
+                payloadJson = JSONObject().put("source", "PeerTube")
+            )
         }
         return null
     }
 
+    // The instance's own mp4 files, best phone-sized first (720p, then 480p,
+    // then whatever exists), skipping torrent-only entries.
+    private fun peertubeBestFile(detail: JSONObject): String? {
+        val files = detail.optJSONArray("files") ?: return null
+        val byLabel = mutableMapOf<String, String>()
+        for (j in 0 until files.length()) {
+            val file = files.optJSONObject(j) ?: continue
+            val url = file.optString("fileUrl")
+            if (!url.startsWith("http") || !url.endsWith(".mp4", ignoreCase = true)) continue
+            val label = file.optJSONObject("resolution")?.optString("label")
+                ?: file.optString("resolution")
+            if (label.isNotBlank()) byLabel[label] = url
+        }
+        for (wanted in listOf("720p", "480p", "360p", "1080p", "240p")) {
+            byLabel[wanted]?.let { return it }
+        }
+        return byLabel.values.firstOrNull()
+    }
+
+    // Commons originals are usually VP9 WebM, which many phone decoders
+    // refuse — the source of most "video won't play" results. The API's
+    // derivatives carry smaller transcodes; take the 480p-class one (and a
+    // true MP4 original whenever the file itself is one).
     private fun wikimediaVideo(query: String): MediaCard? {
         val text = httpGet(
             "https://commons.wikimedia.org/w/api.php?action=query&generator=search" +
                 "&gsrsearch=" + enc(query) + "&gsrnamespace=6&gsrlimit=6" +
-                "&prop=imageinfo&iiprop=url|mime&format=json"
+                "&prop=videoinfo&viprop=url|mime|derivatives&format=json"
         ) ?: return null
         val pages = json(text)?.optJSONObject("query")?.optJSONObject("pages") ?: return null
         val keys = pages.keys()
         while (keys.hasNext()) {
             val page = pages.optJSONObject(keys.next()) ?: continue
-            val info = page.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
+            val info = page.optJSONArray("videoinfo")?.optJSONObject(0) ?: continue
             val mime = info.optString("mime")
-            if (mime != "video/webm" && mime != "video/ogv") continue
-            val url = info.optString("url")
-            if (url.isBlank()) continue
-            return MediaCard(
-                mediaType = MediaCard.TYPE_VIDEO,
-                title = page.optString("title").removePrefix("File:").substringBeforeLast('.'),
-                subtitle = "Wikimedia Commons",
-                artworkUrl = "",
-                streamOrDownloadUrl = url,
-                fileExtension = if (mime == "video/webm") "webm" else "ogv",
-                payloadJson = JSONObject().put("source", "Wikimedia Commons")
-            )
+            val original = info.optString("url")
+            if (original.isBlank()) continue
+            if (mime == "video/mp4") {
+                return commonsVideoCard(page, original, "mp4")
+            }
+            if (mime != "video/webm" && mime != "video/ogv" && mime.isNotBlank()) continue
+            val derivative = commonsDerivative(info) ?: original
+            val ext = extensionOf(derivative).ifBlank { "webm" }
+            return commonsVideoCard(page, derivative, ext)
         }
         return null
     }
+
+    private fun commonsDerivative(info: JSONObject): String? {
+        val derivatives = info.optJSONArray("derivatives") ?: return null
+        var best: String? = null
+        var bestScore = Int.MIN_VALUE
+        for (i in 0 until derivatives.length()) {
+            val der = derivatives.optJSONObject(i) ?: continue
+            val src = der.optString("src")
+            if (!src.startsWith("http")) continue
+            val key = der.optString("transcodekey")
+            val score = when {
+                key.contains("480p") -> 30
+                key.contains("360p") -> 25
+                key.contains("720p") -> 20
+                key.contains("240p") -> 15
+                src.endsWith(".webm", ignoreCase = true) -> 10
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = src
+            }
+        }
+        return best
+    }
+
+    private fun commonsVideoCard(page: JSONObject, url: String, ext: String): MediaCard =
+        MediaCard(
+            mediaType = MediaCard.TYPE_VIDEO,
+            title = page.optString("title").removePrefix("File:").substringBeforeLast('.'),
+            subtitle = "Wikimedia Commons",
+            artworkUrl = "",
+            streamOrDownloadUrl = url.substringBefore('?'),
+            fileExtension = ext,
+            payloadJson = JSONObject().put("source", "Wikimedia Commons")
+        )
 
     // -- APKs (F-Droid, GitHub Releases) ------------------------------------------
 
@@ -491,7 +645,11 @@ object MediaFetchers {
         return githubApk(query)
     }
 
-    // F-Droid: its package search is a page, its package data is JSON.
+    // F-Droid: its package search is a page, its package data is JSON. The
+    // API answers with the package's suggested version (no per-apk list, no
+    // display name), and the apk itself lives at
+    // repo/<package>_<suggestedVersionCode>.apk — reading an "apks" array
+    // that is not there is what made every F-Droid install fail.
     private fun fdroidApk(query: String): ApkHit? {
         val searchHtml = httpGet(
             "https://f-droid.org/packages/?q=" + enc(query), browser = true
@@ -501,31 +659,51 @@ object MediaFetchers {
             .map { it.groupValues[1] }
             .filter { it != "packages" }
             .distinct()
+            .sortedByDescending { fdroidScore(it, query) }
             .toList()
-        for (pkg in packageNames.take(3)) {
+        for (pkg in packageNames.take(4)) {
             val info = json(httpGet("https://f-droid.org/api/v1/packages/$pkg")) ?: continue
-            val packages = info.optJSONArray("packages") ?: continue
-            for (i in 0 until packages.length()) {
-                val entry = packages.optJSONObject(i) ?: continue
-                val packageName = entry.optString("packageName")
-                if (packageName != pkg) continue
-                val apks = entry.optJSONArray("apks") ?: continue
-                for (j in 0 until apks.length()) {
-                    val apk = apks.optJSONObject(j) ?: continue
-                    val apkName = apk.optString("apkName")
-                    if (apkName.isBlank()) continue
-                    return ApkHit(
-                        title = entry.optString("localized", pkg).substringBeforeLast('.'),
-                        packageName = pkg,
-                        versionName = apk.optString("versionName"),
-                        downloadUrl = "https://f-droid.org/repo/$apkName",
-                        iconUrl = "https://f-droid.org/data/icons/$pkg.128.png",
-                        source = "F-Droid"
-                    )
+            val suggested = info.optInt("suggestedVersionCode", 0)
+            if (suggested <= 0) continue
+            var versionName = ""
+            val packages = info.optJSONArray("packages")
+            for (i in 0 until (packages?.length() ?: 0)) {
+                val entry = packages?.optJSONObject(i) ?: continue
+                if (entry.optInt("versionCode") == suggested) {
+                    versionName = entry.optString("versionName")
+                    break
                 }
             }
+            return ApkHit(
+                title = fdroidTitle(pkg),
+                packageName = pkg,
+                versionName = versionName,
+                downloadUrl = "https://f-droid.org/repo/${pkg}_$suggested.apk",
+                iconUrl = "https://f-droid.org/data/icons/$pkg.128.png",
+                source = "F-Droid"
+            )
         }
         return null
+    }
+
+    // The search page lists lookalikes first; the package that actually
+    // matches the words asked for wins.
+    private fun fdroidScore(pkg: String, query: String): Int {
+        val lowerPkg = pkg.lowercase()
+        val tokens = query.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length > 1 }
+        var score = 0
+        tokens.forEach { token ->
+            if (token in lowerPkg) score += 10
+            if (lowerPkg.substringAfterLast('.') == token) score += 20
+        }
+        return score
+    }
+
+    // The API carries no display name; the package's last segment, tidied,
+    // is the honest title until the app itself is installed.
+    private fun fdroidTitle(pkg: String): String {
+        val segment = pkg.substringAfterLast('.')
+        return segment.replaceFirstChar { it.uppercase() }
     }
 
     // GitHub Releases: the repo search, then its newest release's .apk asset.
@@ -543,18 +721,38 @@ object MediaFetchers {
                 httpGet("https://api.github.com/repos/$fullName/releases/latest")
             ) ?: continue
             val assets = release.optJSONArray("assets") ?: continue
+            // Releases often ship several apks (arm64, x86, universal,
+            // debug); the universal/arm build is the one this phone runs.
+            var bestAsset: String? = null
+            var bestApkScore = Int.MIN_VALUE
             for (j in 0 until assets.length()) {
                 val asset = assets.optJSONObject(j) ?: continue
                 val url = asset.optString("browser_download_url")
                 if (!url.endsWith(".apk", ignoreCase = true)) continue
+                val name = asset.optString("name").lowercase()
+                val score = when {
+                    "debug" in name -> -50
+                    "arm64" in name -> 30
+                    "universal" in name -> 25
+                    "arm-v7" in name || "armeabi" in name -> 10
+                    "x86" in name -> -10
+                    else -> 0
+                }
+                if (score > bestApkScore) {
+                    bestApkScore = score
+                    bestAsset = url
+                }
+            }
+            if (bestAsset != null) {
                 return ApkHit(
                     title = repo.optString("full_name").substringAfter('/'),
                     packageName = "",
                     versionName = release.optString("tag_name"),
-                    downloadUrl = url,
-                    iconUrl = repo.optString("owner").let {
-                        repo.optJSONObject("owner")?.optString("avatar_url").orEmpty()
-                    },
+                    downloadUrl = bestAsset,
+                    // No artwork URL exists for a GitHub release apk; the
+                    // card draws a monogram tile (or the real icon once
+                    // installed) instead of the repo owner's avatar.
+                    iconUrl = "",
                     source = "GitHub"
                 )
             }
