@@ -155,6 +155,30 @@ class ConverterAndVideosTest {
     }
 
     @Test
+    fun `the asked-for video beats a popular unrelated one`() {
+        val ranked = UnifiedVideos.rank(
+            listOf(
+                candidate(
+                    "Funny cats compilation weekly",
+                    artwork = "https://example.com/a.jpg", popularity = 1_000_000.0
+                ),
+                candidate("Kingda Ka roller coaster on ride")
+            ),
+            VideoDurationType.ANY,
+            "Kingda Ka roller coaster video"
+        )
+        assertEquals("Kingda Ka roller coaster on ride", ranked[0].title)
+    }
+
+    @Test
+    fun `query tokens drop filler words`() {
+        assertEquals(
+            setOf("kingda", "roller", "coaster"),
+            UnifiedVideos.queryTokens("show me a video of the Kingda Ka roller coaster please")
+        )
+    }
+
+    @Test
     fun `normalizeTitle folds case and punctuation`() {
         assertEquals("apollo 11 the film", UnifiedVideos.normalizeTitle("Apollo 11: The Film!"))
     }

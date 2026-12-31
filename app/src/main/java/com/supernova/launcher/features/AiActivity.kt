@@ -2379,6 +2379,18 @@ class AiActivity : AppCompatActivity() {
 
     // A plain "try again" / "retry" / "do it again" — the user wants the last
     // agent task run once more, not a chat answer.
+    // A bare "continue" through the send box: resume the last answer (or
+    // task) from where it stopped. Exact short phrases only — "continue
+    // watching videos of trains" is a fresh ask, not a resumption.
+    private fun isContinueRequest(text: String): Boolean {
+        val t = text.trim().lowercase().trimEnd('.', '!', '?', '…')
+        if (t.isEmpty()) return false
+        return t in CONTINUE_PHRASES ||
+            t.startsWith("continue where") || t.startsWith("continue from") ||
+            t.startsWith("resume where") || t.startsWith("resume from") ||
+            t.startsWith("keep going") || t.startsWith("carry on")
+    }
+
     private fun isRetryRequest(text: String): Boolean {
         val t = text.trim().lowercase().trimEnd('.', '!', '?')
         if (t.isEmpty()) return false
@@ -2399,6 +2411,19 @@ class AiActivity : AppCompatActivity() {
         val lastTask = lastAgentInstruction
         if (lastTask != null && isRetryRequest(text)) {
             runAgent(lastTask, display = "Try again: $lastTask")
+            return
+        }
+        // "Continue" / "resume" / "keep going": pick the last answer back
+        // up exactly where it stopped. A reply cut off by a limit (or a
+        // dropped stream) is already saved whole-so-far in the chat, so
+        // continuing merges into that same message. In agent mode it
+        // re-runs the last task instead, like "try again" does.
+        if (isContinueRequest(text)) {
+            if (inputMode == InputMode.AGENT && lastTask != null) {
+                runAgent(lastTask, display = "Continue: $lastTask")
+            } else {
+                sendContinuation()
+            }
             return
         }
         // An attached media file plus conversion words ("turn this into
@@ -2457,6 +2482,90 @@ class AiActivity : AppCompatActivity() {
     private fun nativeSearchActive(): Boolean =
         FeatureStore.liveWebSearch(this) &&
             AiClient.supportsNativeSearch(AiProvider.of(FeatureStore.providerId(this)))
+
+    // "Continue": the last assistant message picks up where it stopped.
+    // Its partial text is already saved in the chat (a truncated reply
+    // is stored whole-so-far, stream partials included); the model gets
+    // the history plus a continue instruction, and what it writes next
+    // is merged into that same message — seamless even mid-word.
+    private fun sendContinuation() {
+        val temp = tempChat
+        val messages = temp?.messages
+            ?: (FeatureStore.chats(this).firstOrNull { it.id == chatId }
+                ?: FeatureStore.mainChat(this)).messages
+        val lastIndex = messages.indexOfLast { it.role == "assistant" }
+        if (lastIndex < 0 || messages[lastIndex].text.isBlank()) {
+            toast("Nothing to continue yet — ask me something first.")
+            return
+        }
+        val partial = messages[lastIndex].text
+        setThinking(true)
+        setResponding(true)
+        if (::thinkingView.isInitialized) thinkingView.visibility = View.VISIBLE
+        showLiveBubble()
+        chatJob = lifecycleScope.launch(Dispatchers.IO) {
+            AgentActivityLog.beginChat(applicationContext, "Continue")
+            val result = AiEngine.reply(
+                this@AiActivity, messages, CONTINUE_PROMPT,
+                useMemory = temp == null || tempPersonalized,
+                saveMemory = temp == null,
+                onPartial = { partialText -> updateLivePartial(partialText) }
+            )
+            AgentActivityLog.finishChat(result.getOrNull().orEmpty())
+            withContext(Dispatchers.Main) {
+                clearLiveBubble()
+                setResponding(false)
+                setThinking(false)
+                if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
+                val continuation = result.getOrNull().orEmpty()
+                if (continuation.isBlank()) {
+                    toast("That answer could not be continued just now.")
+                    refreshMessages()
+                    return@withContext
+                }
+                storeMergedContinuation(partial, mergeContinuation(partial, continuation))
+                refreshMessages()
+                avatarResponded(continuation)
+                maybeAutoSpeak(continuation)
+            }
+        }
+    }
+
+    // A mid-word cut joins with nothing between; anything else gets a
+    // breath of whitespace so sentences do not fuse.
+    private fun mergeContinuation(partial: String, continuation: String): String {
+        val cont = continuation.trimStart()
+        if (partial.isEmpty() || cont.isEmpty()) return partial + cont
+        val lastChar = partial.last()
+        val firstChar = cont.first()
+        val wordSplit = lastChar.isLetterOrDigit() && firstChar.isLetterOrDigit()
+        return if (wordSplit) partial + cont else partial + "\n" + cont
+    }
+
+    // The merged text replaces the partial message it grew from (found
+    // by its exact text, in the main chat or a temporary one alike).
+    @Suppress("ReturnCount")
+    private fun storeMergedContinuation(partial: String, merged: String) {
+        val temp = tempChat
+        if (temp != null) {
+            val idx = temp.messages.indexOfLast { it.role == "assistant" && it.text == partial }
+            if (idx >= 0) {
+                tempChat = temp.copy(messages = temp.messages.mapIndexed { i, msg ->
+                    if (i == idx) msg.copy(text = merged) else msg
+                })
+            }
+            return
+        }
+        val chat = FeatureStore.chats(this).firstOrNull { it.id == chatId } ?: return
+        val idx = chat.messages.indexOfLast { it.role == "assistant" && it.text == partial }
+        if (idx < 0) return
+        FeatureStore.putChat(
+            this,
+            chat.copy(messages = chat.messages.mapIndexed { i, msg ->
+                if (i == idx) msg.copy(text = merged) else msg
+            })
+        )
+    }
 
     // An attached file to convert: the user's bubble goes in, a converter
     // card shows the live progress of the on-device conversion, and the
@@ -2745,7 +2854,11 @@ class AiActivity : AppCompatActivity() {
                 val result = AiEngine.reply(this@AiActivity, updated.messages.dropLast(1), text,
                     useMemory = tempPersonalized, saveMemory = false, attachment = att,
                     onPartial = { partial -> updateLivePartial(partial) })
-                val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
+                // A cut-off reply keeps what was written (saved below as
+                // the answer), so "continue" can resume from that spot.
+                val answer = result.getOrElse {
+                    livePartialLatest.ifBlank { "I could not answer that. ${it.message ?: ""}" }
+                }
                 AgentActivityLog.finishChat(answer)
                 withContext(Dispatchers.Main) {
                     clearLiveBubble()
@@ -5863,7 +5976,7 @@ class AiActivity : AppCompatActivity() {
             "On (the default): wait for the whole reply, then show it once, formatted. " +
                 "Off: replies stream in as they are written, code included.", 13f))
         val liveSearch = CheckBox(this).apply {
-            text = "Live web search (providers that support it)"
+            text = "Live web search — off uses Strata's RSS news instead"
             isChecked = FeatureStore.liveWebSearch(this@AiActivity)
             setTextColor(NovaUi.primaryText(this@AiActivity))
             setOnCheckedChangeListener { _, checked ->
@@ -5908,13 +6021,16 @@ class AiActivity : AppCompatActivity() {
         dialog("AI settings", column)
     }
 
+    @Suppress("CyclomaticComplexMethod")
     private fun showMoreMenu() {
+        val searchLabel = "Live web search: " +
+            if (FeatureStore.liveWebSearch(this)) "On" else "Off (RSS news instead)"
         NovaUi.menu(
             this, "Strata",
             listOf(
                 "Memory", "Soul", "Scheduled tasks", "Feed posts", "Artifacts", "AI images",
                 "Media", "Screenshot", "Record the screen", "AI settings", "Rename me",
-                "Avatar", "Delete this chat"
+                "Avatar", "Delete this chat", searchLabel
             )
         ) { which ->
             when (which) {
@@ -5930,9 +6046,25 @@ class AiActivity : AppCompatActivity() {
                 9 -> safeAction("AI settings") { showAiSettings() }
                 10 -> safeAction("Rename") { showNameSetup(editing = true) }
                 AVATAR_MENU_INDEX -> safeAction("Avatar") { showAvatarPicker() }
+                LIVE_SEARCH_MENU_INDEX -> safeAction("Live web search") { toggleLiveWebSearch() }
                 else -> safeAction("Delete chat") { deleteCurrentChat() }
             }
         }
+    }
+
+    // The More menu's web-search switch: off hands live questions back
+    // to Strata's own RSS lookup (news digests, prices with charts);
+    // on lets supporting providers ground answers in the web again.
+    private fun toggleLiveWebSearch() {
+        val now = !FeatureStore.liveWebSearch(this)
+        FeatureStore.setLiveWebSearch(this, now)
+        toast(
+            if (now) {
+                "Live web search on — supporting providers ground answers in the web."
+            } else {
+                "Live web search off — news and prices use Strata's RSS lookup again."
+            }
+        )
     }
 
     // The saved web pages: open one full screen, pin it to the home
@@ -6579,6 +6711,21 @@ class AiActivity : AppCompatActivity() {
         // base64/text); media over the cap is still picked, staged for
         // the on-device converter instead of carried to the model.
         private const val ATTACH_MAX_MODEL_BYTES = 8_000_000L
+
+        // What a bare "continue" sends in place of a fresh question, and
+        // the short phrases that count as one.
+        private const val CONTINUE_PROMPT =
+            "[The user asked you to continue. Continue your previous message exactly " +
+                "where it stopped, mid-word or mid-sentence if that is where it ended. " +
+                "Do not repeat anything you already said, do not restart, and do not " +
+                "add a preamble — just the continuation text.]"
+        private val CONTINUE_PHRASES = setOf(
+            "continue", "resume", "go on", "keep going", "carry on",
+            "continue please", "please continue", "resume please",
+            "pick up where you left off", "where were we", "and then",
+            "then what", "what happened next", "finish that", "finish it",
+            "complete it"
+        )
         private val MEDIA_EXTS = setOf(
             "mp4", "webm", "mov", "mkv", "3gp", "m4v", "mp3", "m4a", "aac",
             "ogg", "wav", "opus", "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic"
@@ -6606,6 +6753,8 @@ class AiActivity : AppCompatActivity() {
         private const val LISTEN_BUTTON_DP = 30
         // The More menu's Avatar entry (its list grew with Artifacts).
         private const val AVATAR_MENU_INDEX = 11
+        // The More menu's last entry: the live-web-search switch.
+        private const val LIVE_SEARCH_MENU_INDEX = 13
         // Code colouring: one pass over comments/strings/keywords/numbers.
         private const val CODE_C_COMMENT = 0xFF7CA54B.toInt()
         private const val CODE_C_STRING = 0xFFCE9178.toInt()

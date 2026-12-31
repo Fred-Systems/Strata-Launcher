@@ -22,10 +22,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -167,45 +164,62 @@ object MediaConverter {
             }
             .build()
         onProgress(0)
-        suspendCancellableCoroutine<Unit> { cont ->
-            val transformer = Transformer.Builder(context)
-                .apply {
-                    if (removeVideo) setAudioMimeType(MimeTypes.AUDIO_AAC)
-                    addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, result: ExportResult) {
-                            if (cont.isActive) cont.resume(Unit)
-                        }
+        // A Transformer is confined to the thread (looper) it was built
+        // on: building it here and polling it from a coroutine thread is
+        // exactly the "accessed on the wrong thread" failure. So the
+        // whole run — build, start, progress polls, cancel — lives on
+        // one dedicated thread's handler.
+        val thread = android.os.HandlerThread("media-convert").apply { start() }
+        val handler = android.os.Handler(thread.looper)
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                handler.post {
+                    val transformer = Transformer.Builder(context)
+                        .setLooper(thread.looper)
+                        .apply {
+                            if (removeVideo) setAudioMimeType(MimeTypes.AUDIO_AAC)
+                            addListener(object : Transformer.Listener {
+                                override fun onCompleted(composition: Composition, result: ExportResult) {
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
 
-                        override fun onError(
-                            composition: Composition,
-                            result: ExportResult,
-                            exception: ExportException
-                        ) {
-                            if (cont.isActive) {
-                                cont.resumeWithException(
-                                    IllegalStateException("Conversion failed: ${exception.message}")
-                                )
-                            }
+                                override fun onError(
+                                    composition: Composition,
+                                    result: ExportResult,
+                                    exception: ExportException
+                                ) {
+                                    if (cont.isActive) {
+                                        cont.resumeWithException(
+                                            IllegalStateException("Conversion failed: ${exception.message}")
+                                        )
+                                    }
+                                }
+                            })
                         }
-                    })
-                }
-                .build()
-            val poller = CoroutineScope(Dispatchers.IO).launch {
-                val holder = ProgressHolder()
-                while (cont.isActive) {
-                    runCatching {
-                        if (transformer.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            onProgress(holder.progress.coerceIn(0, 100))
+                        .build()
+                    val holder = ProgressHolder()
+                    val poll = object : Runnable {
+                        override fun run() {
+                            if (!cont.isActive) return
+                            runCatching {
+                                if (transformer.getProgress(holder) ==
+                                    Transformer.PROGRESS_STATE_AVAILABLE
+                                ) {
+                                    onProgress(holder.progress.coerceIn(0, 100))
+                                }
+                            }
+                            handler.postDelayed(this, PROGRESS_POLL_MS)
                         }
                     }
-                    delay(PROGRESS_POLL_MS)
+                    handler.postDelayed(poll, PROGRESS_POLL_MS)
+                    cont.invokeOnCancellation {
+                        handler.post { runCatching { transformer.cancel() } }
+                    }
+                    transformer.start(edited, outFile.absolutePath)
                 }
             }
-            cont.invokeOnCancellation {
-                poller.cancel()
-                runCatching { transformer.cancel() }
-            }
-            transformer.start(edited, outFile.absolutePath)
+        } finally {
+            thread.quitSafely()
         }
         onProgress(100)
         if (!outFile.exists() || outFile.length() == 0L) {

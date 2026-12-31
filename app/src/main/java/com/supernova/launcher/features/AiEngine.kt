@@ -289,10 +289,21 @@ object AiEngine {
         // Returned so the chat can offer a Stop: cancelling it ends the reply
         // (the busy flag and any notification are skipped).
         return appScope.launch {
+            // The latest streamed text, kept: if the reply is cut off
+            // (a token limit, a dropped connection), what was written
+            // is saved as the answer instead of thrown away — saying
+            // "continue" then picks up from that exact spot.
+            var latestPartial = ""
             val result = reply(
-                app, updated.messages.dropLast(1), text, useMemory, saveMemory, attachment, onPartial
+                app, updated.messages.dropLast(1), text, useMemory, saveMemory, attachment,
+                onPartial = { partial ->
+                    latestPartial = partial
+                    onPartial?.invoke(partial)
+                }
             )
-            val answer = result.getOrElse { "I could not answer that. ${it.message ?: ""}" }
+            val answer = result.getOrElse {
+                latestPartial.ifBlank { "I could not answer that. ${it.message ?: ""}" }
+            }
             AgentActivityLog.finishChat(answer)
             val fresh = FeatureStore.chats(app).firstOrNull { it.id == chatId } ?: updated
             FeatureStore.putChat(app, fresh.copy(messages = fresh.messages + FeatureStore.ChatMsg("assistant", answer)))

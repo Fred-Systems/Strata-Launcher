@@ -1,0 +1,202 @@
+Strata Launcher v0.4.49
+
+The media system: ask, and it plays, finds, or does it
+- New Presets gallery in Settings (before About): six designed looks — Classic, Minimal Dark, Compact Grid, Magazine, Focus and Workbench — each shown with a live preview of the home screen it makes. Applying one swaps your layout, grid, dock, icons, labels, theme, accent and widget corners, with your current setup saved first as an automatic backup. The old "Apply my exported preset" is gone.
+- The exported/imported backup now covers hidden apps, locked apps, and your Safe Mode: the hidden/locked sets, the Safe Mode allow-list and its home layout. After an import that contained them, Strata offers to set up the codes right then; hidden apps apply as before. The backup never contains the codes themselves.
+
+Agent Transparency (new)
+- New "Thinking" button in the agent panel and on the floating overlay: tap it to watch the agent work in real time — every step it takes, with status (working / waiting for you / done / failed), timestamps and duration, an expandable detail line per step, and the final outcome.
+- Stored only on your device, never sent anywhere; your secrets (passwords, typed text, numbers, downloads) are redacted from the log. "Show Agent Thinking" in AI settings hides the buttons (default: on).
+
+Widgets
+- Corners rebuilt: every Strata widget now draws its own smooth rounded plate behind the content (anti-aliased, exactly your radius, square for "0"), matching the host clip exactly. Weather "picture" backgrounds and the frosted apps-area join in — no more double-arc, mismatched radii, or aliased edges.
+- Every Strata widget gets a Background color menu (long-press, Strata widgets only): a palette of curated colors plus a custom hex — separate from any picture background.
+- Weather hourly line is now a proper time strip you swipe: hours live in a horizontally paged strip (4 hours per page, up to 12 hours), swipe back and forth through the day.
+- Apps area no longer goes blank with many apps: icon sizes step down as the count grows and one automatic smaller retry covers the rest; around 40+ apps it draws small but never breaks.
+
+Smart dock
+- The habit dock is off by default and now actually fills the dock with the apps you reach for at this hour and on this weekday (learned from your launches). Your own dock is kept and restored exactly when you toggle it off.
+
+Shortcuts and the Activities picker
+- The Activities picker and the long-press action sheet now only offer apps you're allowed to see: hidden stays hidden, restricted apps stay out in normal mode (until the restricted code is entered), and in Safe Mode only your Safe Mode apps show.
+- Inside Safe Mode, entering the Safe code (in those pickers' search fields, or the widget search) widens the list: once to every non-restricted app, twice to restricted ones. Outside Safe Mode the restricted code reveals everything, including restricted apps.
+- Strata's Settings shortcut is gone from the shortcuts while Safe Mode is on (or while the restricted code locks Settings); it comes back with them.
+
+Drawer and AI
+- "Fade while sliding in" for the app drawer is now on by default.
+- The first-open experience offers DiceBear avatars alongside the built-in ones (tap to wear, change any time), and a DiceBear face picked from the grid is saved on the tap.
+- The default Pollinations provider now auto-picks a live model on first open (and on provider switch or key save) instead of asking you to fetch one by hand.
+- Avatar previews show a placeholder while the render loads, and selections save before you close the sheet.
+
+Fixes
+- Settings → Backup: pre-import preview now counts hidden, locked and Safe Mode apps too; restore applies them.
+- Habit dock migration: any install that had it on is switched back off once, its dock restored as it was.
+
+Fixes
+- Safe Mode: Strata's built-in apps (Files, Gallery, Camera, Notes, Phone settings) always belong inside Safe Mode and add to the home screen properly — they were keyed to a hard-coded profile serial that never matched on non-owner profiles, and Files/Notes/Phone settings were missing from the always-allowed set entirely.
+- Strata widgets in regular mode: added them in regular mode now appear even if an own alias was admin-locked (they always did in Safe Mode). The start-up widget sweep also no longer deletes the other mode's widget bindings.
+- Safe Mode entry/exit is reconciled at launch, so a restart mid-swap can't leave adds landing in the wrong mode's layout.
+- Page deletion now decides emptiness from the stored layout, not the filtered one: a page holding only locked apps deletes (with Undo) instead of silently doing nothing, and empty pages past the stored page count delete too.
+
+Fixes
+- Widget backgrounds: the host plate now actually draws (the own-package check compared "pkg." against "pkg/class", so every plate was skipped — widgets looked clear and the colour picker did nothing).
+- Avatar placeholder is now clearly visible (0.75 alpha instead of 0.35) while a DiceBear render loads, so the chat never looks blank.
+- Apps area icon budget made more conservative (96px max, tiers at 6/12/24/40 apps) so a crowded area stays under the binder limit.
+- Presets section now has an icon in the Settings root menu.
+- New "Other" smart category: apps that don't match any other category, unless you delete it or no other category is visible.
+- Avatar taps now respond with 36 different shuffled lines instead of repeating one.
+- Thinking panel works for regular chat too (a Thinking chip in the header, timeline of chat replies).
+
+More fixes
+- Weather widget hourly strip rebuilt without a background service (inline flipper pages), the live picture is capped well under the binder limit, and any frame that still won't parcel falls back to a plain weather frame instead of a stuck placeholder.
+- Apps area: icons are always freshly rasterized (or a monogram when an app has none), so cells never show a bare label; a labels-only draw is the last resort before the "too many apps" note.
+- Avatars in the AI chat now actually measure their children (the wrapper never called super.onMeasure, leaving every avatar 0x0 — clickable but blank); DiceBear thumbnails size to fit the dialog so none are cut off on small phones.
+- Safe Mode setup: new "Clear recents when entering Safe Mode" option. It snapshots your recents (Usage Access, explained in a dialog when you tick it), empties recents while locked, and brings the apps back when you leave (opened fresh).
+- Typing a number in search now also finds contacts by their number, with Call and Text buttons on their cards.
+
+More fixes (v0.4.33)
+- Widget adds are resilient on ROMs without the system allow screen: Strata's own widgets retry the bind bare and place anyway instead of failing with "Couldn't add the widget"; a missing provider info at placing time falls back to the picked provider.
+- Live answers in chat: ask for a stock or crypto price ("AAPL stock price", "price of bitcoin") and the reply carries the real quote (Yahoo Finance, no key) plus an interactive history chart — drag across it to inspect any day. "News about X" returns the latest headlines. No model call is spent on these.
+- Avatar changes default to DiceBear (AI settings toggle): asking in chat or through the agent designs DiceBear unless you name a built-in style; with the default off the old built-in-first behaviour returns. Asking for several avatar options now offers several cards to Save from.
+- DiceBear "Save" in chat now always takes effect: saving a DiceBear face supersedes a previously built CUSTOM avatar instead of being silently outranked by it.
+
+More fixes (v0.4.34)
+- Weather hourly strip no longer risks the whole widget: placement and preview use a plain layout, the swipeable flipper only arrives with real data, and any frame that won't apply falls back to the plain strip with the hours inline. The apps-area widget now renders off the main thread.
+- News answers are real headlines now (Google News RSS, story titles with sources stripped) instead of search-result homepages.
+- Stock and crypto charts gained a timeline switch (1W 1M 3M 6M 1Y) on top of drag-to-inspect, over a year of daily history.
+- Safe Mode recents clearing tries any "Clear all" button first, then fast flings (a slow drag just snaps back).
+- More live tools, in chat and for the agent (new live_lookup action): weather by place name, currency conversion, the time in a city, and Wikipedia summaries — all free, no keys.
+
+More fixes (v0.4.35)
+- Apps-area icons now verify pixels: the catalog's home-rendered icon is checked for actual drawn pixels and falls through to the raw package icon, then a monogram — the blank-placeholder render that left label-only cells since the icon-look change can no longer win.
+- Weather hourly flipper flattened to direct hour cells (no page level), placement/preview stay on the plain layout, and any failed update publishes the plain strip with real data.
+- News answers carry each story's description snippet under its headline (Google News RSS), not just bare titles.
+- Voice, everywhere: tap the speaker button under any reply (or "Listen" in its long-press menu) to hear it read aloud; AI settings gains "Read replies aloud automatically". The mic now runs on one shared setting for chat and the search bars — Automatic tries system voice typing, then on-device speech, then recording, keeps whichever works as the new default, and you can pick the way yourself in AI settings.
+
+More fixes (v0.4.36)
+- Weather and apps-area widgets fixed for real on restrictive ROMs (the "couldn't add widget" / blank-widget phones, DuoQin F21 Pro included): the cause was the framework's RemoteViews filter rejecting non-stock views — the plain-View spacers are now LinearLayouts, the swipeable hourly flipper is gone (the hours strip is plain cells you tap to page through the day), and every widget update now falls back to a plain ROM-proof frame with real data instead of an error view.
+- News answers carry the article's own words now: each headline is enriched with the outlet's snippet, and the top stories are deep-read from the publisher's page — the first real paragraphs of the article, not just a title and a link. Pages that refuse (paywalls, bot walls) fall back to the snippet quietly.
+- AI feed posts are written from live news: before writing, Strata pulls today's real stories on your interests (military, NFL, whatever you've told it) and the post is grounded in what actually happened — no invented events.
+- Hold-to-talk voice in the AI chat: press and hold the mic to talk — a live waveform rises and falls with your voice and the transcript appears as you speak (on-device mode). Tap Send while still recording to stop and send your voice note (or your dictated text); let go and send with an empty box and the voice note goes on its own.
+- "Check for updates" shows only the newest release's own summary now, instead of the whole accumulated changelog history.
+
+More fixes (v0.4.37)
+- Weather widget: changing the text size no longer blanks the widget ("couldn't add widget"). The size was being applied to the hours strip's container — a layout, not a text view — which threw when the host drew it. The hour labels now carry the size instead.
+- Weather widget background colour works like it reads: picking a Background colour now overrules the standard card (the widget returns to Standard, recoloured — picture modes paint over any colour, so they hid it). Picking any of the three weather backgrounds (Standard, Weather picture, Live weather) switches the colour off again.
+- Chosen-apps (apps area) icons are visible again: the icon view was measured 0px wide inside its cell, so every icon was invisible while labels showed. The whole icon chain is also guarded per app now, so one bad icon can't blank the grid.
+- Drawer category tabs: the Other tab gets its own icon (three dots) instead of the All tab's squares, so the two never look the same icon-only.
+- Widget Background colour dialog gains a colour chart: drag the dot on the saturation square (and the hue strip) to the exact colour you want. The hex box follows while you drag; letting go applies it.
+- Web code from the AI (HTML) gets a Preview button under the code in chat — tap it and the page runs right there in a sheet, JavaScript and all.
+- Asking the AI to change code it already wrote now edits that code — the reply is the same code with only your changes — instead of a fresh rewrite, unless you ask for a new one from scratch.
+- AI chat: the message box now sits above the keyboard by default while you type. AI settings gains "Keep the message box above the keyboard" to switch back to the older panning behaviour.
+- Settings spacing tightened around toggles: toggle rows are shorter (less dead air around single-line titles) and the gap above each settings group is smaller, so Features below App limits and toggle groups elsewhere no longer float apart.
+
+More fixes (v0.4.38)
+- Chosen-apps (apps area) widget: holding an app now opens its menu and lets you drag it, instead of the app launching instantly — the hold was judged too strictly on small screens, so the tap fired before the menu could. Moving one app onto another now actually swaps their places.
+- Apps area settings: adjust the icon size (relative to each cell, so every app still fits the widget at any size) and a "Show app names" toggle for icons-only with no labels.
+- Dragging on the home screen: hold near a screen edge and it flips to the next page (or opens a new one when there is none) — the edge zone is wider and reacts faster now. Apps and dock icons swap places as you hover, without having to let go; the dock swaps live too.
+- Safe Mode "clear recents": far more reliable. It now verifies recents is truly empty (reopening and re-scanning) and retries the whole clear when it is not, instead of sometimes just opening recents and leaving the apps there. It aims to clear on every phone, every time.
+- AI feed posts: like or dislike any post, and delete any post. The AI reads your likes and dislikes and writes more of what you like. By default it keeps only the last five posts (a custom number is in AI settings).
+- AI "try again": after a task fails or you stop it, say "try again" and it re-runs that same task.
+- AI messaging: asking it to send a message now goes through your default messaging app (Google Messages or whatever you use), writes the message the way a real person would, and never sends the same message twice.
+- AI agent: it no longer loops — when it is about to repeat the same action (sending the same message again, the same tap), it detects that and changes approach. Conversation tasks ("keep the conversation going, wait for them to reply and answer") get a much larger step budget and run until you stop them or the conversation clearly ends.
+- Strata AI now shows up on the system's recent-apps (overview) screen.
+- Weather widget: a new "Wallpaper" background — just the weather wallpaper photo, edge to edge with no border, and without the live rain, snow and cloud effects (pick "Live weather" if you want those).
+
+More fixes (v0.4.39)
+- Chosen-apps (apps area) widget: the icon-size setting actually adjusts the icons now (it drew the padding onto the bitmap, but the catalog icon ignored those bounds — icons are drawn into the inset square directly). Moving an app onto another now really swaps them in the widget (the drop was measuring against a width the drag had just cleared).
+- Apps area: adjust the Frost level — how milky the frosted glass behind the icons is (0 clear to 100 opaque), in the widget's settings.
+- Clock widget: changing the background blend after placing it now takes effect right away (the plate is re-evaluated when you return to the home screen; before, it kept the placement-time look).
+- AI web pages: Preview is now full screen and minimizable. Save it as an artifact (find them anytime in the AI area's Artifacts), pin it to your home screen from the preview or from Artifacts, and delete any artifact there.
+- The agent's live area now sits in the chat right after the instruction that started it, and stays there while you keep chatting below it — a new agentic question moves it to that question.
+- Your question appears in the chat instantly now, before the AI (or a live lookup) answers.
+- Chatting with people or AI bots in WhatsApp, Telegram or the ChatGPT app: the agent keeps the same chat rules there too — answer what they said, never send the same line twice, wait for replies.
+- Every Strata widget now has its own proper preview card in the widget picker (clock, apps area, carousel, notifications, quick tiles, world clock, and a refreshed weather preview).
+
+More fixes (v0.4.40)
+- Chosen-apps (apps area) widget: moving an app onto another now really swaps them inside the widget. The drop used to be worked out from grid geometry that could disagree with what was drawn (and the home screen's drop cells were offered over the widget, so it looked like a home-screen move). It now drops onto the widget's own cell under your finger, and the home screen's grid is hidden while you are over the widget.
+- Temporary chat no longer crashes the launcher: sending a message touched the attachment row from a background thread, which Android refuses. It now happens on the main thread before the reply is fetched.
+- Stop any reply: a Stop button sits by Send while Strata is answering (chat, temporary chat, or a live lookup) — tap it to cancel, including a wait to resume after a quota blip.
+- Code is colour-coded by default now (keywords, strings, numbers, comments), with an AI settings toggle to go back to plain monospace.
+- Every widget can take the same corner shape as Strata's widgets by default (a new setting leaves third-party widgets to their own shape).
+- Clock widget: the background blend you pick in its settings now applies right away when you return to the home screen, not only at placement.
+- AI feed posts: each post now focuses on one single thing (not a blend of topics), never repeats the topic or picture of the recent posts, and no longer ends with the image's URL.
+- Safe Mode: an option to sweep the notification shade clean in the background as Safe Mode opens, so it starts free of leftover alerts without slowing entry.
+- AI agent: it can take a screenshot whenever you ask (saved to the gallery), and when it finishes it tells you in the chat what it did, tied back to what you asked. Opening apps is friendlier now ("chatgpt", "whatsapp", "messages" and other everyday names resolve to the right app), and if it is blocked because Accessibility is off, a button takes you straight to those settings.
+- Long answers and agent tasks now resume on their own after a quota or network interruption (a longer cool-down on the free provider, a short one on the keyed ones) instead of dead-ending, so a long job still completes.
+- Asking about something current ("what is going on with…", "is … still…") is checked against live news so the answer reflects what is actually happening, not stale training.
+- Asking for a file (a video to watch, an APK, a document) — the agent can fetch it into Download/Strata, and in chat a direct link gets a Save button.
+
+More fixes (v0.4.41)
+- Chosen-apps (apps area) widget: dragging one app onto another now swaps them reliably and instantly. The drop was aiming at your finger rather than the icon you were carrying, so on the small cells it often landed on a gap and nothing moved; it now drops onto the cell under the icon itself.
+- Saving a file the AI sent no longer crashes Strata. A video (or any) link that redirects, 404s, or drops mid-download is handled gracefully with a message instead of tearing the app down, and a half-saved file is cleaned up.
+- Third-party widgets keep the same rounded corners as Strata's widgets after they finish loading. The framework re-asserted its own square shape the moment a widget's content landed; the launcher's radius is now re-applied so they stay rounded (unless you change it in settings).
+- The "Thinking…" line is gone: while Strata is replying — including in a temporary chat — three thick dots now roll and fade in a smooth wave in its place.
+
+More fixes (v0.4.42)
+- Chosen-apps (apps area) widget: the app that opens is always the one you tapped. Tapping two apps that share the same activity name (a very common ".MainActivity") used to reuse one launch target, so a cell could open a different app than its icon — and the same collision made places look like they switched on their own. Every app now gets its own launch target.
+- Chosen-apps (apps area) widget: moving an app onto another really swaps them, for good this time. The move is now resolved by the app you grabbed (not by a position that a redraw could have shifted), a drop landing on a gap between icons still moves the nearest app, and a hold that starts on an app can no longer be hijacked into dragging the whole widget.
+- Chosen-apps (apps area) widget: icons are sharp again. They were rendered at a fixed small size and blown up to the cell, so every icon looked soft; they are now drawn at the cell's own resolution (stepping down only when a very crowded area needs the binder room), matching the home screen's quality.
+- Third-party widgets keep their rounded corners on every phone: the round is now cut into the drawing itself, so a ROM that resets the widget's shape when its content lands can no longer square the corners off.
+- New one-tap corner fix for third-party widgets: hold one and choose "Make rounded (Strata style)" and it takes the exact shape of a Strata widget — no slider, no dialog. A per-widget corner pick now also wins over the global corner setting, so "round this one widget" always means round.
+
+More fixes (v0.4.43)
+- The media system: ask Strata for something to play, watch, read, install, or use, and it finds it itself from free, key-free services and shows it as an interactive card right in the chat. No accounts, no API keys, nothing to sign up for.
+- Podcasts: "play the latest Joe Rogan episode" — Strata searches the show, picks the episode you asked for (by number, by topic, or the newest), and the card plays it with skip, scrub, and download.
+- Music and radio: songs (Audius, with the Internet Archive behind it) and live stations (Radio Browser) play inline — radio hides the scrubber, because there is nothing to scrub to, and the wave moves while it plays.
+- Audiobooks and ebooks: free LibriVox audiobooks start at chapter one; Project Gutenberg books download as EPUB with one tap.
+- Videos: Internet Archive, PeerTube, and Wikimedia Commons — a compact player with fullscreen, or download the file.
+- Open-source apps: "find an apk for NewPipe" — F-Droid first, GitHub Releases behind it — with Download APK and Install (or Open App when it is already installed). Install checks the unknown-sources right, reuses a file already in Downloads, and opens Android's installer when the download lands.
+- Wallpapers: Wikimedia Commons and NASA's Astronomy Picture of the Day — preview it, Set Home, Set Lock, or save it to Pictures.
+- The phone's own controls: flashlight, do-not-disturb, and brightness toggles, plus one-tap Wi-Fi / Bluetooth / battery-saver screens, the clock's timer and alarm, opening apps, and navigation — a card where the toggles live, an instant answer where the action already ran.
+- Your own stuff: search your files (PDFs, documents, downloads) and your contacts — call or message a contact straight from the card; permissions are asked for only when you use it.
+- Live utilities: weather cards (temp, high/low, rain, wind — in your units), recipes with tick-off ingredients and a cooking-timer button, currency conversion at live rates with arithmetic solved on the device, and QR codes drawn on the phone with Share and Save.
+- Strata's assistant knows all of this: it routes these asks to the media system instead of guessing links, and can still show a card itself when it finds a real, direct URL.
+
+More fixes (v0.4.44)
+- Media cards play and download properly now. Music streams were dying on redirect chains, and downloads were refused by hosts that dislike the download manager's bare request; both now start from the real file URL with a browser-like request, a filename sanitized for the filesystem, and errors reported on the card instead of silence.
+- The music player is modernized: rounded artwork, a bigger centred Play button, light controls on the dark card, an error line when a stream fails, and the animated wave grown to match.
+- Videos: Fullscreen and Rotate buttons under the player (the controller's fullscreen button works too), a compact player that stands the music down, and an Open fallback for codecs the phone cannot decode. PeerTube results now resolve through the video's own instance, Internet Archive picks a phone-sized MP4 instead of the first multi-GB original, and Wikimedia uses a smaller transcode instead of the original VP9 file many phones refuse.
+- Ebooks open in a built-in reader: tap Read on a book card and it opens chapter by chapter in warm serif text — earlier/later chapters, text size, and your place remembered per book. Download EPUB still saves the file.
+- APK cards show the app's icon (the installed app's own icon when it is on the phone, fetched artwork otherwise, a monogram tile when neither exists), F-Droid installs use the repo's suggested-version APK, and GitHub picks the arm64/universal build instead of a debug one.
+- Phone settings through Strata actually change things: volume up/down/to a percentage/mute run at once with the system panel showing, and a settings card from the assistant now carries a working slider, toggles, or screen link for the exact action named — no more dead cards.
+- Chat text is typeset properly: bold, italic, strikethrough, inline code, headings, aligned lists, block quotes, and tappable links all render as Strata speaks.
+
+More fixes (v0.4.45)
+- Media that could not play, fixed at the root: music cards no longer store a signed URL that expires about two hours after the search — the link is resolved fresh every time you press Play or Download, so yesterday's card still plays today. Every candidate (song, video, podcast episode) is now probed for real media bytes before its card is offered, which is also the end of video downloads that saved a tiny HTML error page instead of a playable file.
+- Video fullscreen no longer turns the screen sideways-and-stuck: the player now fills the landscape height correctly, resizes after the rotation settles, and the chat screen survives rotation instead of being rebuilt (the "Strata isn't responding" after fullscreen).
+- Strata can change itself from chat: ask it to add a widget (clock, weather, apps area, carousel, notifications, quick tiles, world clock, zmanim), add an app to the home screen, remove an app or widget, move an app to another page or into the dock, change the grid size, round or square the widget corners, change the accent colour, or toggle code colouring — you get one short line with an Apply card, and tapping it does the work through the launcher's own layout engine.
+- Replies stream in live now: answers — code included — appear as they are written instead of after a long wait, with a new AI settings switch ("Only deliver final results") to wait for the whole formatted reply if you prefer.
+- Chosen-apps (apps area): the hold menu gains Move left / Move right, a guaranteed one-place swap by the held app itself, alongside the drag.
+- Third-party widget corners get one more guarantee: widgets without a Strata plate now draw through a software layer when rounded, so ROMs that drop the outline/path clip on hardware canvases can no longer leave them square.
+
+More fixes (v0.4.46)
+- A wallpaper you set now stays set. Once you give the home screen or the lock screen a picture of your own — from a chat card, the wallpaper picker, or anywhere else — that screen stops taking the weather picture, while the other keeps getting it. Turning the weather wallpaper back on lifts the opt-out again.
+- Media cards are only ever offered with links the app has verified. The assistant no longer writes card links from memory — those were the dead "Sintel/Big Buck Bunny" cards (the demo bucket they pointed at now refuses everyone); every playable card now comes from the fetchers, which check the file really plays before showing it.
+- APK downloads and installs use the two paths this phone is known to honour — the same MediaStore download the chat's Save button uses, and the same cached-file install the update screen uses — instead of the system download manager that kept failing. "Download APK" saves to Downloads; "Install" checks the install right, reuses a cached copy, and opens Android's installer.
+- Third-party widget corners are now as smooth as Strata's: the round is masked with an anti-aliased shape instead of a hard-cut clip, so the "cut" look is gone on every phone, not just the ones that keep the outline.
+- Streaming replies no longer show an empty bubble: the answer bubble appears the moment its first words arrive (never before), survives the chat rebuilding underneath it, and a reply that never streams simply never shows one.
+- The AI area got a design pass: softer, more modern reply and message bubbles, roomier line and message spacing for readability, and a gently lifted message composer.
+
+More fixes (v0.4.47)
+- Media cards always render now, never show as a jumble of letters. A card written across several lines (or holding braces inside its title) is read whole instead of being skipped, and a card named "music" or "radio" — kinds the chat did not have a player for — now opens the audio player (a radio station as a live stream). Songs and radio stations that previously showed raw text now show a working player.
+- The Settings lock is now a disguise. While Settings is locked (Safe Mode's lock or the restricted code), opening Settings opens the built-in Phone settings — it reads as an ordinary settings list, so the lock stays hidden. Type the Safe Mode code (inside Safe Mode) or the restricted code (outside it) into its search bar and the real Settings opens for that visit; Back leaves through Home, never onto the real Settings behind it. Outside the lock, the same search bar simply filters the list.
+- Streaming replies are off by default now: answers arrive whole and formatted ("Only deliver final results"). Turn streaming on in AI settings to watch a reply appear as it is written, code included.
+- Media is only offered after it is verified: a song, video or podcast is probed for real media bytes before its card appears, archive.org's busy signals (503/429) are retried once rather than writing a good file off as dead, and a candidate that will not verify is no longer offered at all — so the cards you get play and download, and the ones that used to arrive broken simply do not.
+
+More fixes (v0.4.48)
+- Dragging an app between places in the chosen-apps area now actually moves it: the drop saved the new order but never redrew the widget, so the swap was invisible until some later redraw showed it — which read as "it doesn't switch" (and occasionally as places switching by themselves). The move now refreshes the area at once.
+- Widget corners are rounder for good: instead of relying on the phone's outline clip or a hardware layer blend (both of which this kind of modified ROM renders square or aliased — the cut corners), every rounded widget is now composited through a software bitmap mask with a smooth anti-aliased edge. Strata's own widgets and third-party ones alike.
+- Leaving a video's full screen can no longer flip the screen back and forth: entering locks landscape outright instead of asking the sensor, and leaving hands the screen back portrait instead of to the sensor while the phone is still tilted — the flipping relaid the whole chat every turn and tripped the "Strata isn't responding" dialog.
+- Archive.org playback is steadier: links pinned to one archive server (the ia…/dn… hosts) are rewritten to the download address that picks a live server each time, and when a stream still fails, the player quietly re-aims at a working alternate server from the item's metadata before giving up — the "couldn't play this media" cards for those videos and songs should now play.
+- New on-device converter: attach a video, audio file or picture in chat (the chip above the message box shows its name and content:// address), then just ask — "turn this into audio", "compress to 480p", "trim the first 10 seconds", "convert to WebP", "make a PDF of this". Everything happens on the phone with Media3 (extract audio to Music, downscale to Movies, trim by clipping, images via the native codecs, PDFs via PdfDocument) — zero servers, zero keys. The chat shows a live progress card while it encodes, then the result with Open, Share and the exact "Saved to …" path.
+- Video asking got wider and smarter: one parallel search across Internet Archive, PeerTube, Wikimedia Commons, NASA, the Library of Congress and Odysee (Europeana and Vimeo join when their optional free keys are configured), each provider timed out on its own so a slow one never blocks the rest. Results are length-matched to the ask — "full movie" means an hour or more, a clip means under twenty minutes — de-duplicated across providers, ranked by popularity, thumbnail and a direct file, and only verified-playable ones become cards (up to three to choose from).
+- Live answers are grounded now: Gemini, Claude, OpenAI, OpenRouter and Perplexity use their native web search by default (AI settings toggle), with the sources listed under the reply. Providers without native search keep Strata's RSS news lookup for current questions, and if a model or key tier refuses the search parameters, the request is retried cleanly without them — no error ever reaches you.
+- New Screen orientation widget: Portrait, Landscape, Reverse and Auto buttons that turn the home screen itself, remembered across restarts.
+
+More fixes (v0.4.49)
+- Widgets are their real colors again, and properly rounded: the bitmap corner mask blended the wrong way round (keeping the white mask instead of the widget), washing every widget white. It now erases outside the round rect and keeps the widget — Strata's own and third-party alike — with the smooth corner.
+- Attached-file conversion runs: the encoder is now confined to its own dedicated thread (Media3 Transformers refuse to be touched from any other thread, which is what "accessed on the wrong thread" meant). "Turn this mp4 into audio" and friends convert on the phone as intended.
+- Video answers match what was asked: results are ranked by relevance first (the ask's own words found in the title outweigh popularity combined), and the archive/PeerTube searches no longer sort by downloads/views — a popular video about something else can no longer outrank the one requested.
+- "Continue" resumes: a reply cut off by a limit or a dropped stream is now saved whole-so-far instead of being thrown away, and saying continue / resume / keep going picks that exact message back up and merges the rest into it — mid-word if that's where it stopped. In agent mode it re-runs the last task the same way.
+- The live-web-search switch moved to the front: the chat's Strata (⋯) menu now shows "Live web search: On/Off" and flips it in one tap (turning it off hands news and prices back to Strata's RSS lookup, charts included). The AI-settings checkbox says so too.

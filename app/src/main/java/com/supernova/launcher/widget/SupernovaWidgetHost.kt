@@ -255,13 +255,16 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private val plateStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     // The rounded-corner mask, composited on a software bitmap: the
-    // widget's content renders into an offscreen bitmap, is kept only
-    // inside an anti-aliased round rect (PorterDuff SRC_IN against a
-    // round-rect mask bitmap), and blitted out. Bitmap compositing is
-    // the one rounding every canvas honours smoothly — outline clips
-    // and hardware layer blends are exactly what modified ROMs render
-    // aliased (the staircase "cut" corners) or not at all, across three
-    // attempts now. Applies to every widget with a radius in effect,
+    // widget's content renders into an offscreen bitmap, then the
+    // round-rect mask is drawn over it with PorterDuff DST_IN — the
+    // content (destination) survives only where the mask (source) is
+    // opaque, i.e. inside the anti-aliased round rect, colours intact.
+    // (The reverse blend, SRC_IN, keeps the mask itself — every widget
+    // washed white — which is how the first bitmap attempt shipped.)
+    // Bitmap compositing is the one rounding every canvas honours
+    // smoothly — outline clips and hardware layer blends are exactly
+    // what modified ROMs render aliased (the staircase "cut" corners)
+    // or not at all. Applies to every widget with a radius in effect,
     // Strata's own plates included.
     private var cornerContentBitmap: android.graphics.Bitmap? = null
     private var cornerMaskBitmap: android.graphics.Bitmap? = null
@@ -273,7 +276,7 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private var maskInsetY = -1f
 
     private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN)
+        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
     }
     private val maskFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE

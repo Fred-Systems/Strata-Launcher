@@ -573,10 +573,13 @@ object MediaFetchers {
         mediatype: String,
         count: Int
     ): List<Pair<String, Double>> {
+        // No sort: the archive's own relevance order is the point (a
+        // downloads sort surfaced popular videos about something else
+        // entirely — downloads ride along only as a ranking tiebreak).
         val text = httpGet(
             "https://archive.org/advancedsearch.php?q=" + enc(query) +
                 "+AND+mediatype:$mediatype&fl%5B%5D=identifier&fl%5B%5D=title" +
-                "&fl%5B%5D=downloads&rows=10&page=1&sort%5B%5D=downloads+desc&output=json"
+                "&fl%5B%5D=downloads&rows=10&page=1&output=json"
         ) ?: return emptyList()
         val docs = json(text)?.optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
         return (0 until docs.length()).mapNotNull { i ->
@@ -765,8 +768,7 @@ object MediaFetchers {
     // unverified fallback is offered here any more.
     fun peertubeVideoCandidates(query: String): List<VideoCandidate> {
         val text = httpGet(
-            "https://sepiasearch.org/api/v1/search/videos?search=" + enc(query) +
-                "&count=8&sort=-views",
+            "https://sepiasearch.org/api/v1/search/videos?search=" + enc(query) + "&count=8",
             browser = true
         ) ?: return emptyList()
         val data = json(text)?.optJSONArray("data") ?: return emptyList()
