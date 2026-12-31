@@ -651,6 +651,25 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun setAiStreamFinalOnly(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("ai_stream_final_only", on).apply()
 
+    // Native live web search, on by default: providers that support it
+    // (Gemini, Claude, OpenAI, OpenRouter, Perplexity) ground live answers
+    // in current web results, with their sources shown under the reply.
+    // Providers without it keep Strata's own live lookup (the RSS news
+    // digest and price fetches), and a provider that rejects the search
+    // parameters is retried cleanly without them.
+    fun liveWebSearch(context: Context): Boolean =
+        prefs(context).getBoolean("ai_live_search", true)
+    fun setLiveWebSearch(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("ai_live_search", on).apply()
+
+    // The screen orientation the orientation widget last chose for the
+    // launcher itself (an ActivityInfo.SCREEN_ORIENTATION_* value), applied
+    // whenever the launcher is created. Int.MIN_VALUE: never chosen.
+    fun launcherOrientation(context: Context): Int =
+        prefs(context).getInt("launcher_orientation", Int.MIN_VALUE)
+    fun setLauncherOrientation(context: Context, mode: Int) =
+        prefs(context).edit().putInt("launcher_orientation", mode).apply()
+
     // -- Widget corners -------------------------------------------------------
     // Whether every widget (third party included) is clipped to the same
     // Strata corner radius by default. Off: only the per-widget pick applies

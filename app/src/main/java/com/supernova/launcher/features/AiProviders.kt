@@ -26,6 +26,7 @@ enum class AiProvider(
     ANTHROPIC("Claude (Anthropic)", "https://api.anthropic.com/v1", true, Style.ANTHROPIC, "sk-ant-..."),
     GEMINI("Gemini (Google)", "https://generativelanguage.googleapis.com/v1beta", true, Style.GEMINI, "AIza..."),
     OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1", true, Style.OPENAI, "sk-or-..."),
+    PERPLEXITY("Perplexity (Sonar, online)", "https://api.perplexity.ai", true, Style.OPENAI, "pplx-..."),
     NVIDIA("NVIDIA NIM", "https://integrate.api.nvidia.com/v1", true, Style.OPENAI, "nvapi-..."),
     GROQ("Groq", "https://api.groq.com/openai/v1", true, Style.OPENAI, "gsk_..."),
     DEEPSEEK("DeepSeek", "https://api.deepseek.com/v1", true, Style.OPENAI),
@@ -63,10 +64,29 @@ data class AiAttachment(
     val textContent: String = "",
     val sizeBytes: Long = 0L,
     // Further page images (PDF pages after the first), mime to base64.
-    val extraImages: List<Pair<String, String>> = emptyList()
+    val extraImages: List<Pair<String, String>> = emptyList(),
+    // The picked file's own URI (content://...), shown on the
+    // attachment chip above the message box.
+    val uri: String = "",
+    // Media (video/audio/image) staged into the app's cache at pick
+    // time, so the on-device converter can read it without depending on
+    // the pick grant surviving. Blank for the model's own kinds.
+    val localPath: String = ""
 )
 
+@Suppress("LargeClass")
 object AiClient {
+
+    // Providers with a native live web search: Gemini's googleSearch tool,
+    // Claude's web_search server tool, OpenAI's web_search (Responses
+    // API), OpenRouter's web plugin, and Perplexity's always-online Sonar
+    // models. Everything else answers clean (no search parameters at
+    // all) and keeps Strata's own RSS live lookup for current questions.
+    fun supportsNativeSearch(provider: AiProvider): Boolean = when (provider) {
+        AiProvider.GEMINI, AiProvider.ANTHROPIC, AiProvider.OPENAI,
+        AiProvider.OPENROUTER, AiProvider.PERPLEXITY -> true
+        else -> false
+    }
 
     // The model the UI should treat as current when none was picked yet.
     fun defaultModel(provider: AiProvider, saved: String): String = saved.ifBlank {
@@ -75,6 +95,7 @@ object AiClient {
             AiProvider.ANTHROPIC -> "claude-sonnet-4-5"
             AiProvider.GEMINI -> "gemini-3.5-flash-lite"
             AiProvider.OPENROUTER -> "openrouter/auto"
+            AiProvider.PERPLEXITY -> "sonar"
             AiProvider.NVIDIA -> "meta/llama-3.3-70b-instruct"
             AiProvider.GROQ -> "llama-3.3-70b-versatile"
             AiProvider.DEEPSEEK -> "deepseek-chat"
@@ -118,7 +139,7 @@ object AiClient {
             }
         }
 
-    @Suppress("LongParameterList")
+    @Suppress("LongParameterList", "CyclomaticComplexMethod")
     suspend fun chat(
         context: Context,
         provider: AiProvider,
@@ -131,29 +152,41 @@ object AiClient {
         // of tries. The wait is cancellable, so leaving the screen stops it.
         autoResume: Boolean = false
     ): Result<String> {
-        suspend fun once(): Result<String> = withContext(Dispatchers.IO) {
+        suspend fun once(useSearch: Boolean): Result<String> = withContext(Dispatchers.IO) {
             runCatching {
                 val cleanModel = defaultModel(provider, model)
                 when (provider.style) {
                     AiProvider.Style.POLLINATIONS -> pollinationsChat(cleanModel, system, messages)
-                    AiProvider.Style.ANTHROPIC -> anthropicChat(provider, apiKey, cleanModel, system, messages)
-                    AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages)
+                    AiProvider.Style.ANTHROPIC -> anthropicChat(
+                        provider, apiKey, cleanModel, system, messages, useSearch
+                    )
+                    AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages, useSearch)
                     else -> {
                         val base = provider.base(context)
                         if (base.isBlank()) throw IllegalStateException("Add your server address in provider settings")
                         openAiChat(
                             base.trimEnd('/'), apiKey, cleanModel, system, messages,
-                            thinking = FeatureStore.thinkingLevel(context, provider.name)
+                            thinking = FeatureStore.thinkingLevel(context, provider.name),
+                            provider = provider, liveSearch = useSearch
                         )
                     }
                 }
             }
         }
-        var result = once()
+        var useSearch = FeatureStore.liveWebSearch(context) && supportsNativeSearch(provider)
+        var result = once(useSearch)
+        // A model or key tier that refuses the search parameters answers
+        // HTTP 400: retry once without them, seamlessly — the user never
+        // sees the rejection, and providers without native search (the
+        // RSS lookup's territory) are exactly what this falls back to.
+        if (result.isFailure && useSearch && isSearchRejection(result.exceptionOrNull())) {
+            useSearch = false
+            result = once(false)
+        }
         var resumes = 0
         while (result.isFailure && autoResume && resumes < MAX_AUTO_RESUMES) {
             delay(if (provider == AiProvider.POLLINATIONS) RESUME_FREE_MS else RESUME_WAIT_MS)
-            result = once()
+            result = once(useSearch)
             resumes++
         }
         return result
@@ -162,6 +195,28 @@ object AiClient {
     private const val MAX_AUTO_RESUMES = 2
     private const val RESUME_FREE_MS = 45_000L
     private const val RESUME_WAIT_MS = 10_000L
+    private const val MAX_SOURCES = 5
+    private const val ANTHROPIC_SEARCH_MAX_USES = 5
+
+    // A provider refusing the native-search parameters: its HTTP 400
+    // (unsupported tool / grounding parameter on this model or tier).
+    private fun isSearchRejection(error: Throwable?): Boolean =
+        error?.message?.contains("HTTP 400") == true
+
+    // The sources a grounded answer came from, appended under it as
+    // plain links (title — url), so the chat shows where live facts
+    // came from without any new card kind.
+    private fun withSources(text: String, sources: List<Pair<String, String>>): String {
+        val seen = LinkedHashMap<String, String>()
+        sources.forEach { (title, url) ->
+            if (url.startsWith("http")) seen.putIfAbsent(url, title)
+        }
+        if (seen.isEmpty()) return text
+        val lines = seen.entries.take(MAX_SOURCES).joinToString("\n") { (url, title) ->
+            if (title.isBlank()) "- $url" else "- ${title.trim()} — $url"
+        }
+        return "$text\n\nSources:\n$lines"
+    }
 
     // Streaming twin of chat(): the reply is handed over piece by piece via
     // onPartial (the accumulated text each time) so code can be watched as
@@ -182,10 +237,13 @@ object AiClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanModel = defaultModel(provider, model)
+            val useSearch = FeatureStore.liveWebSearch(context) && supportsNativeSearch(provider)
             when (provider.style) {
                 AiProvider.Style.POLLINATIONS -> pollinationsStream(cleanModel, system, messages, onPartial)
-                AiProvider.Style.ANTHROPIC -> anthropicStream(provider, apiKey, cleanModel, system, messages, onPartial)
-                AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages)
+                AiProvider.Style.ANTHROPIC -> anthropicStream(
+                    provider, apiKey, cleanModel, system, messages, useSearch, onPartial
+                )
+                AiProvider.Style.GEMINI -> geminiChat(provider, apiKey, cleanModel, system, messages, useSearch)
                     .also { onPartial(it) }
                 else -> {
                     val base = provider.base(context)
@@ -193,6 +251,7 @@ object AiClient {
                     openAiStream(
                         base.trimEnd('/'), apiKey, cleanModel, system, messages,
                         thinking = FeatureStore.thinkingLevel(context, provider.name),
+                        provider = provider, liveSearch = useSearch,
                         onPartial = onPartial
                     )
                 }
@@ -220,8 +279,10 @@ object AiClient {
         } else body
     }
 
+    @Suppress("LongParameterList")
     private fun openAiPayload(
-        model: String, system: String, messages: List<AiMessage>, thinking: String, stream: Boolean
+        model: String, system: String, messages: List<AiMessage>, thinking: String, stream: Boolean,
+        provider: AiProvider? = null, liveSearch: Boolean = false
     ): JSONObject {
         val all = mutableListOf<AiMessage>()
         if (system.isNotBlank()) all += AiMessage("system", system)
@@ -245,19 +306,106 @@ object AiClient {
         // Providers that take a reasoning effort get the level the user set;
         // the ones that don't ignore it.
         if (thinking.isNotBlank()) payload.put("reasoning_effort", thinking.lowercase())
+        // OpenRouter's web plugin grounds any model in live results; the
+        // sources it used come back as url_citation annotations.
+        if (liveSearch && provider == AiProvider.OPENROUTER) {
+            payload.put("plugins", JSONArray().put(JSONObject().put("id", "web")))
+        }
         if (stream) payload.put("stream", true)
         return payload
     }
 
+    @Suppress("LongParameterList")
     private fun openAiChat(
         base: String, key: String, model: String, system: String, messages: List<AiMessage>,
-        thinking: String = ""
+        thinking: String = "", provider: AiProvider? = null, liveSearch: Boolean = false
     ): String {
-        val payload = openAiPayload(model, system, messages, thinking, stream = false)
+        // OpenAI's own web search lives on the Responses API — the chat
+        // completions endpoint has no such tool. If that call is refused
+        // (a model without search, a tier without it), the plain call
+        // answers instead; the user never sees the rejection.
+        if (liveSearch && provider == AiProvider.OPENAI) {
+            runCatching { return openAiResponsesChat(base, key, model, system, messages) }
+        }
+        val payload = openAiPayload(model, system, messages, thinking, stream = false, provider, liveSearch)
         val body = httpPost("$base/chat/completions", payload.toString(), bearer(key))
-        val choices = JSONObject(body).optJSONArray("choices") ?: throw IllegalStateException("No reply from provider")
-        return choices.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty()
+        val root = JSONObject(body)
+        val choices = root.optJSONArray("choices") ?: throw IllegalStateException("No reply from provider")
+        val text = choices.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty()
             .ifBlank { choices.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty() }
+            .ifBlank { throw IllegalStateException("Empty reply from provider") }
+        return withSources(text, openAiSources(root, provider))
+    }
+
+    // The sources an OpenAI-shaped answer was grounded in: Perplexity's
+    // top-level citations, and the url_citation annotations OpenRouter's
+    // web plugin (and search-preview models) attach to the message.
+    private fun openAiSources(root: JSONObject, provider: AiProvider?): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        if (provider == AiProvider.PERPLEXITY) {
+            val citations = root.optJSONArray("citations") ?: JSONArray()
+            for (i in 0 until citations.length()) {
+                val url = citations.optString(i)
+                if (url.isNotBlank()) out += "" to url
+            }
+        }
+        val annotations = root.optJSONArray("choices")?.optJSONObject(0)
+            ?.optJSONObject("message")?.optJSONArray("annotations") ?: JSONArray()
+        for (i in 0 until annotations.length()) {
+            val citation = annotations.optJSONObject(i)?.optJSONObject("url_citation") ?: continue
+            out += citation.optString("title") to citation.optString("url")
+        }
+        return out
+    }
+
+    // OpenAI's Responses API with its web_search tool: the answer text
+    // plus the sources the search used (the web_search_call's source
+    // list and the message's url_citations).
+    @Suppress("CyclomaticComplexMethod")
+    private fun openAiResponsesChat(
+        base: String, key: String, model: String, system: String, messages: List<AiMessage>
+    ): String {
+        val input = JSONArray(messages.map { msg ->
+            val content = JSONArray()
+                .put(JSONObject().put("type", "input_text").put("text", msg.text))
+            if (msg.imageBase64.isNotBlank()) {
+                content.put(JSONObject().put("type", "input_image")
+                    .put("image_url", "data:${msg.imageMime};base64,${msg.imageBase64}"))
+            }
+            JSONObject().put("role", msg.role).put("content", content)
+        })
+        val payload = JSONObject()
+            .put("model", model)
+            .put("input", input)
+            .put("tools", JSONArray().put(JSONObject().put("type", "web_search")))
+        if (system.isNotBlank()) payload.put("instructions", system)
+        val body = httpPost("$base/responses", payload.toString(), bearer(key))
+        val root = JSONObject(body)
+        val sources = mutableListOf<Pair<String, String>>()
+        val collected = StringBuilder()
+        val output = root.optJSONArray("output") ?: JSONArray()
+        for (i in 0 until output.length()) {
+            val item = output.optJSONObject(i) ?: continue
+            if (item.optString("type") == "web_search_call") {
+                val found = item.optJSONObject("action")?.optJSONArray("sources") ?: JSONArray()
+                for (j in 0 until found.length()) {
+                    val source = found.optJSONObject(j) ?: continue
+                    sources += source.optString("title") to source.optString("url")
+                }
+            }
+            val contents = item.optJSONArray("content") ?: JSONArray()
+            for (j in 0 until contents.length()) {
+                val part = contents.optJSONObject(j) ?: continue
+                collected.append(part.optString("text"))
+                val annotations = part.optJSONArray("annotations") ?: JSONArray()
+                for (k in 0 until annotations.length()) {
+                    val citation = annotations.optJSONObject(k)?.optJSONObject("url_citation") ?: continue
+                    sources += citation.optString("title") to citation.optString("url")
+                }
+            }
+        }
+        val text = root.optString("output_text").ifBlank { collected.toString() }
+        return withSources(text, sources)
             .ifBlank { throw IllegalStateException("Empty reply from provider") }
     }
 
@@ -267,9 +415,16 @@ object AiClient {
     @Suppress("LongParameterList")
     private fun openAiStream(
         base: String, key: String, model: String, system: String, messages: List<AiMessage>,
-        thinking: String, onPartial: (String) -> Unit
+        thinking: String, provider: AiProvider? = null, liveSearch: Boolean = false,
+        onPartial: (String) -> Unit
     ): String {
-        val payload = openAiPayload(model, system, messages, thinking, stream = true)
+        // OpenAI with web search answers whole (the Responses API's
+        // stream is a different shape); handed over in one piece, like
+        // Gemini's streaming fallback.
+        if (liveSearch && provider == AiProvider.OPENAI) {
+            return openAiResponsesChat(base, key, model, system, messages).also { onPartial(it) }
+        }
+        val payload = openAiPayload(model, system, messages, thinking, stream = true, provider, liveSearch)
         val acc = StringBuilder()
         httpPostStream("$base/chat/completions", payload.toString(), bearer(key)) { line ->
             val data = line.removePrefix("data:").trim()
@@ -331,7 +486,7 @@ object AiClient {
     @Suppress("LongParameterList")
     private fun anthropicStream(
         p: AiProvider, key: String, model: String, system: String, messages: List<AiMessage>,
-        onPartial: (String) -> Unit
+        liveSearch: Boolean, onPartial: (String) -> Unit
     ): String {
         val payload = JSONObject()
             .put("model", model)
@@ -342,6 +497,14 @@ object AiClient {
                     .put("role", if (msg.role == "assistant") "assistant" else "user")
                     .put("content", msg.text)
             }))
+        if (liveSearch) {
+            payload.put("tools", JSONArray().put(
+                JSONObject()
+                    .put("type", "web_search_20250305")
+                    .put("name", "web_search")
+                    .put("max_uses", ANTHROPIC_SEARCH_MAX_USES)
+            ))
+        }
         if (system.isNotBlank()) payload.put("system", system)
         val acc = StringBuilder()
         httpPostStream(
@@ -364,7 +527,11 @@ object AiClient {
         return acc.toString().ifBlank { throw IllegalStateException("Empty reply from Claude") }
     }
 
-    private fun anthropicChat(p: AiProvider, key: String, model: String, system: String, messages: List<AiMessage>): String {
+    @Suppress("LongParameterList")
+    private fun anthropicChat(
+        p: AiProvider, key: String, model: String, system: String,
+        messages: List<AiMessage>, liveSearch: Boolean = false
+    ): String {
         val payload = JSONObject()
             .put("model", model)
             .put("max_tokens", 4096)
@@ -390,16 +557,58 @@ object AiClient {
                     .put("role", if (msg.role == "assistant") "assistant" else "user")
                     .put("content", content)
             }))
+        if (liveSearch) {
+            payload.put("tools", JSONArray().put(
+                JSONObject()
+                    .put("type", "web_search_20250305")
+                    .put("name", "web_search")
+                    .put("max_uses", ANTHROPIC_SEARCH_MAX_USES)
+            ))
+        }
         if (system.isNotBlank()) payload.put("system", system)
         val body = httpPost("${p.baseUrl}/messages", payload.toString(), anthropicHeaders(key))
         val content = JSONObject(body).optJSONArray("content") ?: JSONArray()
-        return (0 until content.length()).mapNotNull { i ->
+        val text = (0 until content.length()).mapNotNull { i ->
             val o = content.optJSONObject(i)
             if (o?.optString("type") == "text") o.optString("text") else null
-        }.joinToString("\n").ifBlank { throw IllegalStateException("Empty reply from Claude") }
+        }.joinToString("\n")
+        return withSources(text, anthropicSources(content))
+            .ifBlank { throw IllegalStateException("Empty reply from Claude") }
     }
 
-    private fun geminiChat(p: AiProvider, key: String, model: String, system: String, messages: List<AiMessage>): String {
+    // The pages Claude's web search actually opened (the tool result's
+    // hits) and the ones its text cites, as (title, url) sources.
+    @Suppress("CyclomaticComplexMethod")
+    private fun anthropicSources(content: JSONArray): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        for (i in 0 until content.length()) {
+            val block = content.optJSONObject(i) ?: continue
+            when (block.optString("type")) {
+                "web_search_tool_result" -> {
+                    val hits = block.optJSONArray("content") ?: JSONArray()
+                    for (j in 0 until hits.length()) {
+                        val hit = hits.optJSONObject(j) ?: continue
+                        out += hit.optString("title") to hit.optString("url")
+                    }
+                }
+                "text" -> {
+                    val citations = block.optJSONArray("citations") ?: JSONArray()
+                    for (j in 0 until citations.length()) {
+                        val citation = citations.optJSONObject(j) ?: continue
+                        out += citation.optString("title") to citation.optString("url")
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return out
+    }
+
+    @Suppress("LongParameterList")
+    private fun geminiChat(
+        p: AiProvider, key: String, model: String, system: String,
+        messages: List<AiMessage>, liveSearch: Boolean = false
+    ): String {
         val contents = JSONArray(messages.map { msg ->
             val parts = JSONArray().put(JSONObject().put("text", msg.text))
             if (msg.imageBase64.isNotBlank()) {
@@ -422,12 +631,29 @@ object AiClient {
         if (system.isNotBlank()) {
             payload.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
         }
+        // Gemini's grounded search. Strata sends no function
+        // declarations of its own, so googleSearch never has to share
+        // the tools array with anything here.
+        if (liveSearch) {
+            payload.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+        }
         val url = "${p.baseUrl}/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(key, "UTF-8")}"
         val body = httpPost(url, payload.toString(), emptyMap())
         val candidates = JSONObject(body).optJSONArray("candidates") ?: throw IllegalStateException("No reply from Gemini")
-        val parts = candidates.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
-        return (0 until parts.length()).mapNotNull { i -> parts.optJSONObject(i)?.optString("text")?.ifBlank { null } }
-            .joinToString("\n").ifBlank { throw IllegalStateException("Empty reply from Gemini") }
+        val first = candidates.optJSONObject(0)
+        val parts = first?.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
+        val text = (0 until parts.length()).mapNotNull { i ->
+            parts.optJSONObject(i)?.optString("text")?.ifBlank { null }
+        }
+            .joinToString("\n")
+        // The pages the answer was grounded in, when it was grounded.
+        val chunks = first?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks") ?: JSONArray()
+        val sources = (0 until chunks.length()).mapNotNull { i ->
+            val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: return@mapNotNull null
+            web.optString("title") to web.optString("uri")
+        }
+        return withSources(text, sources)
+            .ifBlank { throw IllegalStateException("Empty reply from Gemini") }
     }
 
     // Free image generation: Pollinations, no key, no sign-up.

@@ -745,6 +745,25 @@
         </activity>
 
         <receiver
+            android:name=".features.OrientationWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_orientation_desc">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_orientation_info" />
+        </receiver>
+
+        <!-- One tap of that widget, applied and gone. -->
+        <activity
+            android:name=".features.OrientationActivity"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <receiver
             android:name=".features.NotificationWidgetProvider"
             android:exported="true"
             android:label="@string/widget_notifications_desc">

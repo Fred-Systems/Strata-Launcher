@@ -31,8 +31,8 @@ object MediaFetchers {
     private const val PROBE_NO = 0
     private const val PROBE_THROTTLED = 1
     private const val PROBE_OK = 2
-    private const val PROBE_ATTEMPTS = 2
-    private const val PROBE_RETRY_DELAY_MS = 600L
+    private const val PROBE_ATTEMPTS = 3
+    private const val PROBE_RETRY_DELAY_MS = 900L
     private const val BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
 
@@ -50,6 +50,58 @@ object MediaFetchers {
                     "User-Agent",
                     if (browser) BROWSER_UA else USER_AGENT
                 )
+                setRequestProperty("Accept", "*/*")
+            }
+            if (connection.responseCode !in 200..299) null
+            else connection.inputStream.bufferedReader().use { it.readText() }
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("media fetch", e)
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    // POST a JSON body (the provider APIs that are not GET searches).
+    // Null on any failure, like httpGet.
+    fun httpPostJson(url: String, json: String, browser: Boolean = false): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "POST"
+                instanceFollowRedirects = true
+                setRequestProperty(
+                    "User-Agent",
+                    if (browser) BROWSER_UA else USER_AGENT
+                )
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "*/*")
+                doOutput = true
+            }
+            connection.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            if (connection.responseCode !in 200..299) null
+            else connection.inputStream.bufferedReader().use { it.readText() }
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("media fetch", e)
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    // GET with a bearer token (the key-gated provider APIs).
+    private fun httpGetAuth(url: String, token: String): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Accept", "*/*")
             }
             if (connection.responseCode !in 200..299) null
@@ -498,6 +550,64 @@ object MediaFetchers {
     private fun archiveArtwork(identifier: String): String =
         "https://archive.org/services/img/$identifier"
 
+    // The unified search's archive candidates: the most-downloaded
+    // movie items for the query (popularity is the ranking signal),
+    // each with its best-scoring mp4 files and their real lengths.
+    fun archiveVideoCandidates(query: String): List<VideoCandidate> =
+        archiveTopIdentifiers(query, "movies", 3).flatMap { (identifier, downloads) ->
+            archiveVideoFiles(identifier).take(2).map { (name, url, seconds) ->
+                VideoCandidate(
+                    title = name.substringBeforeLast('.', name),
+                    source = "Internet Archive",
+                    artworkUrl = archiveArtwork(identifier),
+                    url = url,
+                    ext = "mp4",
+                    durationSec = seconds?.toInt(),
+                    popularity = downloads
+                )
+            }
+        }
+
+    private fun archiveTopIdentifiers(
+        query: String,
+        mediatype: String,
+        count: Int
+    ): List<Pair<String, Double>> {
+        val text = httpGet(
+            "https://archive.org/advancedsearch.php?q=" + enc(query) +
+                "+AND+mediatype:$mediatype&fl%5B%5D=identifier&fl%5B%5D=title" +
+                "&fl%5B%5D=downloads&rows=10&page=1&sort%5B%5D=downloads+desc&output=json"
+        ) ?: return emptyList()
+        val docs = json(text)?.optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+        return (0 until docs.length()).mapNotNull { i ->
+            val doc = docs.optJSONObject(i) ?: return@mapNotNull null
+            val identifier = doc.optString("identifier").takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            identifier to doc.optDouble("downloads", 0.0)
+        }.take(count)
+    }
+
+    // (file name, download url, length in seconds) of an item's best
+    // mp4s, scored exactly as the audio path scores its candidates.
+    private fun archiveVideoFiles(identifier: String): List<Triple<String, String, Double?>> {
+        val text = httpGet("https://archive.org/metadata/$identifier") ?: return emptyList()
+        val files = json(text)?.optJSONArray("files") ?: return emptyList()
+        val scored = mutableListOf<Pair<Int, Triple<String, String, Double?>>>()
+        for (i in 0 until files.length()) {
+            val file = files.optJSONObject(i) ?: continue
+            val name = file.optString("name")
+            if (name.isBlank()) continue
+            val score = archiveVideoScore(
+                name.lowercase(), file.optString("format").lowercase(), file.optLong("size", 0L)
+            ) ?: continue
+            val seconds = file.optDouble("length", -1.0).takeIf { it > 0 }
+            scored += score to Triple(
+                name, "https://archive.org/download/$identifier/${encodePath(name)}", seconds
+            )
+        }
+        return scored.sortedByDescending { it.first }.take(2).map { it.second }
+    }
+
     private fun encodePath(path: String): String =
         path.split('/').joinToString("/") { part ->
             runCatching { URLEncoder.encode(part, "UTF-8").replace("+", "%20") }
@@ -616,39 +726,52 @@ object MediaFetchers {
 
     // -- Videos (Internet Archive, PeerTube, Wikimedia Commons) ------------------
 
-    fun searchVideo(query: String): MediaCard? {
-        internetArchiveVideo(query)?.let { return it }
-        peertubeVideo(query)?.let { return it }
-        wikimediaVideo(query)?.let { return it }
-        return null
+    // The unified video search's front door: every provider at once
+    // (UnifiedVideos), ranked, then probed — only candidates whose
+    // bytes verify as real video become cards, and at most three do,
+    // so the user picks between working options, never dead links.
+    fun searchVideos(
+        query: String,
+        duration: VideoDurationType = VideoDurationType.ANY
+    ): List<MediaCard> {
+        val ranked = UnifiedVideos.searchOpenVideos(query, duration)
+        val cards = mutableListOf<MediaCard>()
+        var probed = 0
+        for (candidate in ranked) {
+            if (cards.size >= MAX_VIDEO_CARDS || probed >= MAX_VIDEO_PROBES) break
+            probed++
+            if (!probePlayable(candidate.url, video = true)) continue
+            cards += MediaCard(
+                mediaType = MediaCard.TYPE_VIDEO,
+                title = candidate.title,
+                subtitle = candidate.source,
+                artworkUrl = candidate.artworkUrl,
+                streamOrDownloadUrl = candidate.url,
+                fileExtension = candidate.ext.ifBlank { "mp4" },
+                payloadJson = JSONObject().put("source", candidate.source)
+            )
+        }
+        return cards
     }
 
-    private fun internetArchiveVideo(query: String): MediaCard? {
-        val identifier = archiveSearch(query, "movies") ?: return null
-        val file = firstPlayable(archiveCandidates(identifier, audio = false), video = true)
-            ?: return null
-        return MediaCard(
-            mediaType = MediaCard.TYPE_VIDEO,
-            title = file.first.substringBeforeLast('.', file.first),
-            subtitle = "Internet Archive",
-            artworkUrl = archiveArtwork(identifier),
-            streamOrDownloadUrl = file.second,
-            fileExtension = "mp4",
-            payloadJson = JSONObject().put("source", "archive.org")
-        )
-    }
+    private const val MAX_VIDEO_CARDS = 3
+    private const val MAX_VIDEO_PROBES = 6
 
     // SepiaSearch aggregates many instances; its search results carry no
     // files. The direct file lives on the video's own instance (the host in
     // the result's url), at /api/v1/videos/<uuid> — asking SepiaSearch for
-    // the detail was the dead end that left PeerTube unplayable.
-    private fun peertubeVideo(query: String): MediaCard? {
+    // the detail was the dead end that left PeerTube unplayable. The
+    // unified search probes the winner like every other candidate; no
+    // unverified fallback is offered here any more.
+    fun peertubeVideoCandidates(query: String): List<VideoCandidate> {
         val text = httpGet(
-            "https://sepiasearch.org/api/v1/search/videos?search=" + enc(query) + "&count=5",
+            "https://sepiasearch.org/api/v1/search/videos?search=" + enc(query) +
+                "&count=8&sort=-views",
             browser = true
-        ) ?: return null
-        val data = json(text)?.optJSONArray("data") ?: return null
-        for (i in 0 until data.length()) {
+        ) ?: return emptyList()
+        val data = json(text)?.optJSONArray("data") ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
+        for (i in 0 until minOf(data.length(), 4)) {
             val video = data.optJSONObject(i) ?: continue
             val pageUrl = video.optString("url")
             val host = pageUrl.substringAfter("://", "").substringBefore('/')
@@ -658,21 +781,19 @@ object MediaFetchers {
             val detail = json(
                 httpGet("https://$host/api/v1/videos/$uuid", browser = true)
             ) ?: continue
-            val playback = peertubeFiles(detail)
-                .firstOrNull { probePlayable(it, video = true) }
-                ?: peertubeFiles(detail).firstOrNull() ?: continue
-            return MediaCard(
-                mediaType = MediaCard.TYPE_VIDEO,
+            val file = peertubeFiles(detail).firstOrNull() ?: continue
+            out += VideoCandidate(
                 title = detail.optString("name").ifBlank { video.optString("name", query) },
-                subtitle = "PeerTube",
+                source = "PeerTube",
                 artworkUrl = video.optString("previewUrl")
                     .ifBlank { video.optString("thumbnailUrl") },
-                streamOrDownloadUrl = playback,
-                fileExtension = "mp4",
-                payloadJson = JSONObject().put("source", "PeerTube")
+                url = file,
+                ext = "mp4",
+                durationSec = detail.optInt("duration").takeIf { it > 0 },
+                popularity = video.optDouble("views", 0.0)
             )
         }
-        return null
+        return out
     }
 
     // The instance's own mp4 files, best phone-sized first (720p, then 480p,
@@ -696,34 +817,45 @@ object MediaFetchers {
     // Commons originals are usually VP9 WebM, which many phone decoders
     // refuse — the source of most "video won't play" results. The API's
     // derivatives carry smaller transcodes; take the 480p-class one (and a
-    // true MP4 original whenever the file itself is one).
-    private fun wikimediaVideo(query: String): MediaCard? {
+    // true MP4 original whenever the file itself is one). The unified
+    // search probes these like every other candidate.
+    fun wikimediaVideoCandidates(query: String): List<VideoCandidate> {
         val text = httpGet(
             "https://commons.wikimedia.org/w/api.php?action=query&generator=search" +
                 "&gsrsearch=" + enc(query) + "&gsrnamespace=6&gsrlimit=6" +
-                "&prop=videoinfo&viprop=url|mime|derivatives&format=json"
-        ) ?: return null
-        val pages = json(text)?.optJSONObject("query")?.optJSONObject("pages") ?: return null
+                "&prop=videoinfo&viprop=url|mime|derivatives|length&format=json"
+        ) ?: return emptyList()
+        val pages = json(text)?.optJSONObject("query")?.optJSONObject("pages") ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
         val keys = pages.keys()
-        while (keys.hasNext()) {
+        while (keys.hasNext() && out.size < 4) {
             val page = pages.optJSONObject(keys.next()) ?: continue
             val info = page.optJSONArray("videoinfo")?.optJSONObject(0) ?: continue
             val mime = info.optString("mime")
             val original = info.optString("url")
             if (original.isBlank()) continue
+            val url: String
+            val ext: String
             if (mime == "video/mp4") {
-                if (probePlayable(original.substringBefore('?'), video = true)) {
-                    return commonsVideoCard(page, original, "mp4")
-                }
+                url = original
+                ext = "mp4"
+            } else if (mime == "video/webm" || mime == "video/ogv" || mime.isBlank()) {
+                url = commonsDerivative(info) ?: original
+                ext = extensionOf(url).ifBlank { "webm" }
+            } else {
                 continue
             }
-            if (mime != "video/webm" && mime != "video/ogv" && mime.isNotBlank()) continue
-            val derivative = commonsDerivative(info) ?: original
-            if (!probePlayable(derivative.substringBefore('?'), video = true)) continue
-            val ext = extensionOf(derivative).ifBlank { "webm" }
-            return commonsVideoCard(page, derivative, ext)
+            out += VideoCandidate(
+                title = page.optString("title").removePrefix("File:")
+                    .substringBeforeLast('.'),
+                source = "Wikimedia Commons",
+                artworkUrl = "",
+                url = url.substringBefore('?'),
+                ext = ext,
+                durationSec = info.optDouble("length", 0.0).toInt().takeIf { it > 0 }
+            )
         }
-        return null
+        return out
     }
 
     private fun commonsDerivative(info: JSONObject): String? {
@@ -751,16 +883,251 @@ object MediaFetchers {
         return best
     }
 
-    private fun commonsVideoCard(page: JSONObject, url: String, ext: String): MediaCard =
-        MediaCard(
-            mediaType = MediaCard.TYPE_VIDEO,
-            title = page.optString("title").removePrefix("File:").substringBeforeLast('.'),
-            subtitle = "Wikimedia Commons",
-            artworkUrl = "",
-            streamOrDownloadUrl = url.substringBefore('?'),
-            fileExtension = ext,
-            payloadJson = JSONObject().put("source", "Wikimedia Commons")
-        )
+    // -- More open-content video (NASA, Library of Congress, Odysee) ------------
+
+    // NASA's image & video library needs no key: a search lists items,
+    // each item's collection.json lists its files. Prefer a phone-sized
+    // mp4 (720p/1080p) over the multi-gigabyte original masters.
+    fun nasaVideoCandidates(query: String): List<VideoCandidate> {
+        val text = httpGet(
+            "https://images-api.nasa.gov/search?q=" + enc(query) +
+                "&media_type=video&page_size=6",
+            browser = true
+        ) ?: return emptyList()
+        val items = json(text)?.optJSONObject("collection")?.optJSONArray("items")
+            ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
+        for (i in 0 until minOf(items.length(), 4)) {
+            val item = items.optJSONObject(i) ?: continue
+            val album = item.optString("href").takeIf { it.startsWith("http") } ?: continue
+            val meta = item.optJSONArray("data")?.optJSONObject(0)
+            val title = meta?.optString("title").orEmpty().ifBlank { query }
+            var thumb = ""
+            val links = item.optJSONArray("links")
+            for (j in 0 until (links?.length() ?: 0)) {
+                val href = links?.optJSONObject(j)?.optString("href").orEmpty()
+                if (href.contains("~medium.jpg")) thumb = href
+                if (thumb.isBlank() && href.endsWith(".jpg")) thumb = href
+            }
+            val filesText = httpGet(album, browser = true) ?: continue
+            val files = runCatching { org.json.JSONArray(filesText) }.getOrNull() ?: continue
+            val mp4 = pickNasaMp4(files) ?: continue
+            out += VideoCandidate(
+                title = title, source = "NASA", artworkUrl = thumb, url = mp4, ext = "mp4"
+            )
+        }
+        return out
+    }
+
+    private fun pickNasaMp4(files: org.json.JSONArray): String? {
+        val mp4s = (0 until files.length()).mapNotNull { i ->
+            files.optString(i).takeIf { it.substringBefore('?').lowercase().endsWith(".mp4") }
+        }
+        if (mp4s.isEmpty()) return null
+        fun rankOf(url: String): Int {
+            val lower = url.lowercase()
+            var score = 0
+            if ("720" in lower) score += 40
+            if ("1080" in lower) score += 30
+            if ("~medium" in lower) score += 20
+            if ("~orig" in lower) score -= 50
+            if ("~large" in lower) score -= 10
+            if ("caption" in lower || "subtitle" in lower) score -= 100
+            return score
+        }
+        return mp4s.maxByOrNull { rankOf(it) }
+    }
+
+    // The Library of Congress's open collections: search for video
+    // items, then read the item's own file list for a downloadable mp4.
+    // Best effort behind the browser agent — the service is slow, and a
+    // miss here never holds up the other providers.
+    fun locVideoCandidates(query: String): List<VideoCandidate> {
+        val text = httpGet(
+            "https://www.loc.gov/search/?q=" + enc(query) +
+                "&fo=json&c=12&at=results,pagination",
+            browser = true
+        ) ?: return emptyList()
+        val results = json(text)?.optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
+        var fetched = 0
+        for (i in 0 until results.length()) {
+            if (fetched >= 2 || out.size >= 2) break
+            val result = results.optJSONObject(i) ?: continue
+            val id = result.optString("id")
+            if (!id.startsWith("https://www.loc.gov/item/")) continue
+            if (!locLooksVideo(result)) continue
+            fetched++
+            val itemText = httpGet(id.trimEnd('/') + "/?fo=json", browser = true) ?: continue
+            val item = json(itemText)?.optJSONObject("item") ?: continue
+            val mp4 = locMp4(item) ?: continue
+            out += VideoCandidate(
+                title = item.optString("title").ifBlank { result.optString("title", query) },
+                source = "Library of Congress",
+                artworkUrl = item.optJSONArray("image_url")?.optString(0).orEmpty(),
+                url = mp4,
+                ext = "mp4"
+            )
+        }
+        return out
+    }
+
+    private fun locLooksVideo(result: JSONObject): Boolean {
+        val types = result.optJSONArray("type")
+            ?.let { arr -> (0 until arr.length()).joinToString(" ") { arr.optString(it) } }
+            .orEmpty().lowercase()
+        val mimes = result.optJSONArray("mime_type")
+            ?.let { arr -> (0 until arr.length()).joinToString(" ") { arr.optString(it) } }
+            .orEmpty().lowercase()
+        return "video" in types || "webcast" in types || "motion" in types || "video" in mimes
+    }
+
+    private fun locMp4(item: JSONObject): String? {
+        val resources = item.optJSONArray("resources") ?: return null
+        var fallback: String? = null
+        for (i in 0 until resources.length()) {
+            val files = resources.optJSONObject(i)?.optJSONArray("files") ?: continue
+            for (j in 0 until files.length()) {
+                val file = files.optJSONObject(j) ?: continue
+                val url = file.optString("url")
+                if (!url.startsWith("http")) continue
+                val mime = file.optString("mime_type")
+                val isMp4 = mime.contains("mp4") ||
+                    url.substringBefore('?').lowercase().endsWith(".mp4")
+                if (!isMp4) continue
+                if (mime.contains("mp4")) return url
+                if (fallback == null) fallback = url
+            }
+        }
+        return fallback
+    }
+
+    // Odysee (LBRY): claim_search needs no key. A claim's own page URL
+    // redirects to its direct mp4, which the unified probe verifies
+    // like every other candidate.
+    fun odyseeVideoCandidates(query: String): List<VideoCandidate> {
+        val body = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("method", "claim_search")
+            .put(
+                "params", JSONObject()
+                    .put("text", query)
+                    .put("stream_types", org.json.JSONArray().put("video"))
+                    .put("page_size", 5)
+            )
+            .put("id", 1)
+            .toString()
+        val text = httpPostJson("https://api.na-backend.odysee.com/api/v1/proxy", body)
+            ?: return emptyList()
+        val items = json(text)?.optJSONObject("result")?.optJSONArray("items")
+            ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
+        for (i in 0 until items.length()) {
+            val claim = items.optJSONObject(i) ?: continue
+            val value = claim.optJSONObject("value") ?: continue
+            if (value.optString("stream_type") != "video") continue
+            val claimId = claim.optString("claim_id")
+            val name = claim.optString("normalized_name").ifBlank { claim.optString("name") }
+            if (claimId.isBlank() || name.isBlank()) continue
+            out += VideoCandidate(
+                title = value.optString("title").ifBlank { name },
+                source = "Odysee",
+                artworkUrl = value.optJSONObject("thumbnail")?.optString("url").orEmpty(),
+                url = "https://odysee.com/\$/stream/$name/$claimId",
+                ext = "mp4",
+                durationSec = value.optJSONObject("video")?.optInt("duration")?.takeIf { it > 0 },
+                popularity = claim.optJSONObject("meta")?.optString("support_amount")
+                    ?.toDoubleOrNull() ?: 0.0
+            )
+        }
+        return out
+    }
+
+    // Europeana's open video (TYPE:VIDEO, reusability open). Needs a
+    // free API key in local.properties (europeanaApiKey) — without one
+    // this provider quietly skips itself.
+    fun europeanaVideoCandidates(query: String): List<VideoCandidate> {
+        val key = com.supernova.launcher.BuildConfig.EUROPEANA_API_KEY
+        if (key.isBlank()) return emptyList()
+        val text = httpGet(
+            "https://api.europeana.eu/search.json?wskey=" + enc(key) +
+                "&query=" + enc(query) +
+                "&qf=TYPE%3AVIDEO&qf=REUSABILITY%3Aopen&media=true&rows=8"
+        ) ?: return emptyList()
+        val items = json(text)?.optJSONArray("items") ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val shownBy = item.optString("edmIsShownBy")
+            if (!shownBy.substringBefore('?').lowercase().endsWith(".mp4")) continue
+            out += VideoCandidate(
+                title = item.optJSONArray("dcTitle")?.optString(0).orEmpty().ifBlank { query },
+                source = "Europeana",
+                artworkUrl = item.optString("edmPreview"),
+                url = shownBy,
+                ext = "mp4"
+            )
+        }
+        return out
+    }
+
+    // Vimeo's Creative Commons videos, where a downloadable mp4 is
+    // offered. Needs a token in local.properties (vimeoAccessToken) —
+    // without one this provider quietly skips itself.
+    fun vimeoVideoCandidates(query: String): List<VideoCandidate> {
+        val token = com.supernova.launcher.BuildConfig.VIMEO_ACCESS_TOKEN
+        if (token.isBlank()) return emptyList()
+        val text = httpGetAuth(
+            "https://api.vimeo.com/videos?query=" + enc(query) +
+                "&per_page=8&fields=name,duration,license,link,pictures.sizes.link," +
+                "download.link,download.type,download.quality",
+            token
+        ) ?: return emptyList()
+        val data = json(text)?.optJSONArray("data") ?: return emptyList()
+        val out = mutableListOf<VideoCandidate>()
+        for (i in 0 until data.length()) {
+            val video = data.optJSONObject(i) ?: continue
+            if (!vimeoOpenLicense(video.optString("license"))) continue
+            val downloads = video.optJSONArray("download") ?: continue
+            var best: String? = null
+            var bestRank = Int.MAX_VALUE
+            for (j in 0 until downloads.length()) {
+                val download = downloads.optJSONObject(j) ?: continue
+                val link = download.optString("link")
+                if (!link.substringBefore('?').lowercase().endsWith(".mp4")) continue
+                val rank = when (download.optString("quality")) {
+                    "720p" -> 0
+                    "1080p" -> 1
+                    "360p" -> 2
+                    else -> 3
+                }
+                if (rank < bestRank) {
+                    bestRank = rank
+                    best = link
+                }
+            }
+            val file = best ?: continue
+            val sizes = video.optJSONObject("pictures")?.optJSONArray("sizes")
+            out += VideoCandidate(
+                title = video.optString("name").ifBlank { query },
+                source = "Vimeo",
+                artworkUrl = sizes?.optJSONObject(0)?.optString("link").orEmpty(),
+                url = file,
+                ext = "mp4",
+                durationSec = video.optInt("duration").takeIf { it > 0 }
+            )
+        }
+        return out
+    }
+
+    // Creative Commons / public domain only: anything that names a
+    // license must name an open one; an unnamed license is left to the
+    // download list (Vimeo only offers downloads the owner allowed).
+    private fun vimeoOpenLicense(license: String): Boolean {
+        val lower = license.lowercase()
+        if (lower.isBlank()) return true
+        return "cc" in lower || "public" in lower || lower == "0" || "zero" in lower
+    }
 
     // -- APKs (F-Droid, GitHub Releases) ------------------------------------------
 

@@ -148,6 +148,18 @@ class AiActivity : AppCompatActivity() {
     private val mediaPoller = android.os.Handler(android.os.Looper.getMainLooper())
     private var mediaPollTick: Runnable? = null
 
+    // The converter card's live progress views, while an on-device
+    // conversion runs (one at a time, like the streaming bubble): the
+    // card registers them as it renders, the conversion writes to them,
+    // and the stored message is rewritten once at the end.
+    private var liveConvertId: String? = null
+    private var liveConvertBar: android.widget.ProgressBar? = null
+    private var liveConvertLabel: TextView? = null
+
+    // Archive URLs already given one fresh-resolve retry after a
+    // playback failure, so a dead server is retried once, not forever.
+    private val mediaRetryUrls = HashSet<String>()
+
     private class AudioCardUi(
         val playButton: TextView,
         val wave: MediaWaveView,
@@ -1212,7 +1224,12 @@ class AiActivity : AppCompatActivity() {
             return
         }
         attachRow.visibility = View.VISIBLE
-        attachRow.addView(NovaUi.body(this, "Attached: ${att.name}", 13f, NovaUi.primaryText(this)),
+        // The chip names the file and shows where it came from: its
+        // content:// URI, so a conversion ask ("turn this into audio")
+        // names exactly the file that will be converted on the device.
+        val chipText = "Attached: ${att.name}" +
+            if (att.uri.isBlank()) "" else "\n${att.uri}"
+        attachRow.addView(NovaUi.body(this, chipText, 13f, NovaUi.primaryText(this)),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         attachRow.addView(NovaUi.smallButton(this, "Remove") {
             pendingAttachment = null
@@ -1459,7 +1476,9 @@ class AiActivity : AppCompatActivity() {
             name = file.name,
             mime = "audio/mp4",
             imageBase64 = encoded,
-            sizeBytes = bytes.size.toLong()
+            sizeBytes = bytes.size.toLong(),
+            uri = android.net.Uri.fromFile(file).toString(),
+            localPath = file.absolutePath
         )
         refreshAttachRow()
         toast("Voice message attached — send when ready.")
@@ -1480,6 +1499,11 @@ class AiActivity : AppCompatActivity() {
 
     // Reads the picked file: images are shrunk to a sane size and encoded,
     // text-like files ride along as text, anything else is named only.
+    // Media (video, audio, image) is also staged into the cache as it is
+    // picked — streamed, never held whole — so the on-device converter
+    // can convert a file the model itself never has to carry (and one
+    // larger than the model's own limit).
+    @Suppress("MagicNumber", "ReturnCount", "CyclomaticComplexMethod", "LongMethod")
     private fun readAttachment(uri: android.net.Uri): AiAttachment? {
         val cr = contentResolver
         val name = runCatching {
@@ -1490,10 +1514,22 @@ class AiActivity : AppCompatActivity() {
             cr.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
                 ?.use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
         }.getOrNull() ?: 0L
-        if (size > 8_000_000L) return null
         val mime = cr.getType(uri).orEmpty()
-        val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return null
         val ext = name.substringAfterLast('.', "").lowercase()
+        val isMedia = mime.startsWith("video/") || mime.startsWith("audio/") ||
+            mime.startsWith("image/") || ext in MEDIA_EXTS
+        // Over the model's carry limit: media is still attachable (the
+        // converter stages it by streaming, below); anything else keeps
+        // the old too-big refusal.
+        if (size > ATTACH_MAX_MODEL_BYTES) {
+            if (!isMedia) return null
+            val staged = stageMediaStream(uri, name) ?: return null
+            return AiAttachment(
+                name, mime.ifBlank { "application/octet-stream" },
+                sizeBytes = size, uri = uri.toString(), localPath = staged.absolutePath
+            )
+        }
+        val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return null
         val isText = mime.startsWith("text/") || ext in setOf(
             "txt", "md", "json", "xml", "csv", "log", "kt", "java", "html", "ini", "yml", "yaml", "srt", "vtt"
         )
@@ -1508,7 +1544,8 @@ class AiActivity : AppCompatActivity() {
                     imageBase64 = pages.first(),
                     textContent = "[Attached PDF: $name — ${pages.size} page(s) shown as pictures.]",
                     sizeBytes = size,
-                    extraImages = pages.drop(1).map { "image/jpeg" to it }
+                    extraImages = pages.drop(1).map { "image/jpeg" to it },
+                    uri = uri.toString()
                 )
             }
         }
@@ -1518,7 +1555,10 @@ class AiActivity : AppCompatActivity() {
             else -> null
         }
         if (!docText.isNullOrBlank()) {
-            return AiAttachment(name, "text/plain", textContent = docText.take(20_000), sizeBytes = size)
+            return AiAttachment(
+                name, "text/plain", textContent = docText.take(20_000),
+                sizeBytes = size, uri = uri.toString()
+            )
         }
         return when {
             mime.startsWith("image/") -> {
@@ -1530,12 +1570,48 @@ class AiActivity : AppCompatActivity() {
                 bitmap.recycle()
                 AiAttachment(name, "image/jpeg",
                     android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP),
-                    sizeBytes = size)
+                    sizeBytes = size, uri = uri.toString(),
+                    localPath = stageMediaBytes(bytes, name)?.absolutePath ?: "")
             }
             isText -> AiAttachment(name, mime.ifBlank { "text/plain" },
-                textContent = bytes.decodeToString().take(20_000), sizeBytes = size)
-            else -> AiAttachment(name, mime.ifBlank { "application/octet-stream" }, sizeBytes = size)
+                textContent = bytes.decodeToString().take(20_000), sizeBytes = size,
+                uri = uri.toString())
+            else -> AiAttachment(
+                name, mime.ifBlank { "application/octet-stream" },
+                sizeBytes = size, uri = uri.toString(),
+                localPath = if (isMedia) stageMediaBytes(bytes, name)?.absolutePath ?: "" else ""
+            )
         }
+    }
+
+    // A picked media file into the converter's staging cache: from the
+    // bytes already read (small files) or streamed straight through
+    // (large ones). Null when the copy could not be made.
+    private fun stageMediaBytes(bytes: ByteArray, name: String): java.io.File? = runCatching {
+        val file = java.io.File(
+            com.supernova.launcher.features.media.MediaConverter.sourceDir(this), safeStagedName(name)
+        )
+        file.outputStream().use { it.write(bytes) }
+        file
+    }.getOrNull()
+
+    private fun stageMediaStream(uri: android.net.Uri, name: String): java.io.File? = runCatching {
+        val file = java.io.File(
+            com.supernova.launcher.features.media.MediaConverter.sourceDir(this), safeStagedName(name)
+        )
+        val copied = contentResolver.openInputStream(uri)?.use { input ->
+            file.outputStream().use { out -> input.copyTo(out) }
+        } ?: 0L
+        if (copied == 0L) {
+            file.delete()
+            return null
+        }
+        file
+    }.getOrNull()
+
+    private fun safeStagedName(name: String): String {
+        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return safe.ifBlank { "attachment" }
     }
 
     // A PDF's first pages as JPEG pictures (the model sees documents).
@@ -2313,6 +2389,7 @@ class AiActivity : AppCompatActivity() {
         ) || t.startsWith("try again") || t.startsWith("retry")
     }
 
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
     private fun sendText(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() && pendingAttachment == null) return
@@ -2323,6 +2400,16 @@ class AiActivity : AppCompatActivity() {
         if (lastTask != null && isRetryRequest(text)) {
             runAgent(lastTask, display = "Try again: $lastTask")
             return
+        }
+        // An attached media file plus conversion words ("turn this into
+        // audio", "compress to 480p", "trim the first 10 seconds") is
+        // converted on the device itself: no model call, no server.
+        pendingAttachment?.takeIf { it.localPath.isNotBlank() }?.let { att ->
+            com.supernova.launcher.features.media.ConverterIntent
+                .parse(text, att.mime, att.name)?.let { parsed ->
+                    sendConversion(text, att, parsed)
+                    return
+                }
         }
         val mode = if (inputMode == InputMode.AUTO) {
             // Strata's own layout/widget/settings asks are deterministic ops,
@@ -2354,11 +2441,161 @@ class AiActivity : AppCompatActivity() {
         }
         // Live questions (a stock/crypto price, the news) are answered from
         // the fetched numbers themselves, chart included — no model call.
-        if (LiveLookup.looksLive(text)) {
+        // Except when the provider grounds its own answers in live web
+        // search: then the model answers from the web (with sources),
+        // and the RSS lookup stands down rather than answering first.
+        if (LiveLookup.looksLive(text) && !nativeSearchActive()) {
             sendLiveLookup(text)
             return
         }
         sendChatNormal(text)
+    }
+
+    // The chosen provider grounds live answers natively (and the toggle
+    // is on): live questions go to the model with its web search, not to
+    // the RSS lookup that stands in for providers without one.
+    private fun nativeSearchActive(): Boolean =
+        FeatureStore.liveWebSearch(this) &&
+            AiClient.supportsNativeSearch(AiProvider.of(FeatureStore.providerId(this)))
+
+    // An attached file to convert: the user's bubble goes in, a converter
+    // card shows the live progress of the on-device conversion, and the
+    // stored message is rewritten at the end with the result card
+    // (Open / Share / where it was saved). Nothing leaves the phone.
+    @Suppress("MagicNumber")
+    private fun sendConversion(
+        text: String,
+        att: AiAttachment,
+        parsed: com.supernova.launcher.features.media.ConverterIntent.Parsed
+    ) {
+        pendingAttachment = null
+        refreshAttachRow()
+        appendUser(text.ifBlank { "Convert ${att.name}." })
+        val convertId = "conv-" + System.currentTimeMillis()
+        liveConvertId = convertId
+        setThinking(true)
+        setResponding(true)
+        val running = converterCardJson(convertId, parsed, att, state = "running", progress = 0)
+        appendAssistant("Converting ${att.name} on this phone…\nMEDIA_CARD_JSON: $running")
+        val request = com.supernova.launcher.features.media.MediaConverter.Request(
+            parsed, java.io.File(att.localPath), att.name, att.mime
+        )
+        chatJob = lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                com.supernova.launcher.features.media.MediaConverter.convert(
+                    applicationContext, request
+                ) { pct ->
+                    lifecycleScope.launch(Dispatchers.Main) { updateLiveConvertProgress(pct) }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                setThinking(false)
+                setResponding(false)
+                liveConvertId = null
+                liveConvertBar = null
+                liveConvertLabel = null
+                val finalText = result.fold(
+                    onSuccess = { out ->
+                        "Done — converted on this phone and saved to ${out.savedTo}." +
+                            "\nMEDIA_CARD_JSON: " +
+                            converterCardJson(convertId, parsed, att, "done", 100, out)
+                    },
+                    onFailure = { e ->
+                        "I couldn't convert ${att.name} on this phone. " +
+                            "${e.message ?: "Something went wrong."}" +
+                            "\nMEDIA_CARD_JSON: " +
+                            converterCardJson(convertId, parsed, att, "error", 0, error = e.message)
+                    }
+                )
+                replaceConvertPlaceholder(convertId, finalText)
+                refreshMessages()
+                val spoken = finalText.substringBefore("\nMEDIA_CARD_JSON")
+                avatarResponded(spoken)
+                if (!resumed) {
+                    FeatureStore.notifyAi(
+                        this@AiActivity, FeatureStore.aiName(this@AiActivity).ifBlank { "Strata" }, spoken
+                    )
+                }
+            }
+        }
+    }
+
+    @Suppress("LongParameterList")
+    private fun converterCardJson(
+        convertId: String,
+        parsed: com.supernova.launcher.features.media.ConverterIntent.Parsed,
+        att: AiAttachment,
+        state: String,
+        progress: Int,
+        out: com.supernova.launcher.features.media.MediaConverter.Outcome? = null,
+        error: String? = null
+    ): String {
+        val payload = org.json.JSONObject()
+            .put("convertId", convertId)
+            .put("state", state)
+            .put("progress", progress)
+            .put("operation", parsed.op.name.lowercase())
+            .put("sourceName", att.name)
+        if (out != null) {
+            payload.put("savedTo", out.savedTo)
+            payload.put("resultName", out.fileName)
+            payload.put("resultMime", out.mime)
+            payload.put("resultUri", out.mediaUri)
+            payload.put("sizeBytes", out.sizeBytes)
+        }
+        if (!error.isNullOrBlank()) payload.put("error", error)
+        return MediaCard(
+            mediaType = MediaCard.TYPE_CONVERTER,
+            title = converterTitle(parsed),
+            subtitle = att.name,
+            streamOrDownloadUrl = out?.mediaUri ?: "",
+            fileExtension = out?.fileName?.substringAfterLast('.', "") ?: "",
+            payloadJson = payload
+        ).toJson().toString()
+    }
+
+    private fun converterTitle(
+        parsed: com.supernova.launcher.features.media.ConverterIntent.Parsed
+    ): String = when (parsed.op) {
+        com.supernova.launcher.features.media.ConverterIntent.Op.EXTRACT_AUDIO -> "Extract audio"
+        com.supernova.launcher.features.media.ConverterIntent.Op.CHANGE_QUALITY ->
+            "Compress to ${parsed.targetHeight}p"
+        com.supernova.launcher.features.media.ConverterIntent.Op.TRIM -> "Trim"
+        com.supernova.launcher.features.media.ConverterIntent.Op.CONVERT_IMAGE ->
+            "Convert to ${parsed.targetFormat.uppercase()}"
+        com.supernova.launcher.features.media.ConverterIntent.Op.TO_PDF -> "Make PDF"
+    }
+
+    @Suppress("MagicNumber")
+    private fun updateLiveConvertProgress(pct: Int) {
+        liveConvertBar?.progress = pct.coerceIn(0, 100)
+        liveConvertLabel?.text = "${pct.coerceIn(0, 100)}%"
+    }
+
+    // The running converter card's stored message becomes the finished
+    // one (found by the convert id it carries), in the main chat and in
+    // a temporary one alike.
+    private fun replaceConvertPlaceholder(convertId: String, finalText: String) {
+        val temp = tempChat
+        if (temp != null) {
+            tempChat = temp.copy(
+                messages = temp.messages.map { msg ->
+                    if (msg.role == "assistant" && convertId in msg.text) msg.copy(text = finalText)
+                    else msg
+                }
+            )
+            return
+        }
+        val chat = FeatureStore.chats(this).firstOrNull { it.id == chatId } ?: return
+        FeatureStore.putChat(
+            this,
+            chat.copy(
+                messages = chat.messages.map { msg ->
+                    if (msg.role == "assistant" && convertId in msg.text) msg.copy(text = finalText)
+                    else msg
+                }
+            )
+        )
     }
 
     // A live lookup: the user's bubble goes in FIRST, before the fetch, so
@@ -3577,6 +3814,7 @@ class AiActivity : AppCompatActivity() {
             MediaCard.TYPE_SYSTEM_CONTROL -> addSystemControlCard(content, card)
             MediaCard.TYPE_LOCAL_FINDER -> addLocalFinderCard(content, card)
             MediaCard.TYPE_UTILITY -> addUtilityCard(content, card)
+            MediaCard.TYPE_CONVERTER -> addConverterCard(content, card)
             else -> addGenericMediaCard(content, card)
         }
     }
@@ -3887,23 +4125,87 @@ class AiActivity : AppCompatActivity() {
         exoPlayer = it
         it.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                mediaActiveUrl = null
-                activeAudioUi?.let { ui ->
-                    ui.playButton.text = "Play"
-                    ui.wave.active = false
-                    ui.errorLabel?.apply {
-                        text = "Couldn't play this one. Check your connection, or use Download below."
-                        visibility = View.VISIBLE
-                    }
-                }
-                videoErrorLabel?.apply {
-                    text = "This video couldn't play here. Download it below, or open it in your browser."
-                    visibility = View.VISIBLE
-                }
-                stopMediaPoller()
-                toast("Couldn't play that media.")
+                onMediaPlaybackError()
             }
         })
+    }
+
+    // A stream that will not play: an archive.org file gets one fresh
+    // try first — its download servers fail in bursts (503 pages where
+    // the media should be), and the item's metadata names a working
+    // alternate server to aim at directly. Anything else, or a second
+    // failure, lands on the card's own error line.
+    private fun onMediaPlaybackError() {
+        val player = exoPlayer
+        val url = mediaActiveUrl?.takeIf { "archive.org" in it }
+        if (player != null && url != null && mediaRetryUrls.add(url)) {
+            val wasReady = player.playWhenReady
+            lifecycleScope.launch(Dispatchers.IO) {
+                val fresh = freshArchiveUrl(url)
+                withContext(Dispatchers.Main) {
+                    if (fresh != null && mediaActiveUrl == url) {
+                        mediaActiveUrl = fresh
+                        player.setMediaItem(MediaItem.fromUri(fresh))
+                        player.prepare()
+                        player.playWhenReady = wasReady
+                    } else {
+                        showMediaError()
+                    }
+                }
+            }
+            return
+        }
+        showMediaError()
+    }
+
+    private fun showMediaError() {
+        mediaActiveUrl = null
+        activeAudioUi?.let { ui ->
+            ui.playButton.text = "Play"
+            ui.wave.active = false
+            ui.errorLabel?.apply {
+                text = "Couldn't play this one. Check your connection, or use Download below."
+                visibility = View.VISIBLE
+            }
+        }
+        videoErrorLabel?.apply {
+            text = "This video couldn't play here. Download it below, or open it in your browser."
+            visibility = View.VISIBLE
+        }
+        stopMediaPoller()
+        toast("Couldn't play that media.")
+    }
+
+    // A working direct link for an archive.org file, from the item's
+    // metadata alternate locations (the servers that hold it now).
+    @Suppress("ReturnCount")
+    private fun freshArchiveUrl(url: String): String? {
+        val identifier = archiveItemId(url) ?: return null
+        val text = MediaFetchers.httpGet("https://archive.org/metadata/$identifier") ?: return null
+        val root = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return null
+        val servers = root.optJSONObject("alternate_locations")?.optJSONArray("servers") ?: return null
+        val server = servers.optJSONObject(0) ?: return null
+        val host = server.optString("server")
+        val dir = server.optString("dir")
+        if (host.isBlank() || dir.isBlank()) return null
+        val file = url.substringAfterLast('/').substringBefore('?')
+        val decoded = runCatching { java.net.URLDecoder.decode(file, "UTF-8") }.getOrDefault(file)
+        val encoded = runCatching {
+            java.net.URLEncoder.encode(decoded, "UTF-8").replace("+", "%20")
+        }.getOrDefault(file)
+        return "https://$host$dir/$encoded"
+    }
+
+    // The archive.org item an URL belongs to: /download/<id>/... or a
+    // direct <host>/<n>/items/<id>/... link.
+    @Suppress("ReturnCount")
+    private fun archiveItemId(url: String): String? {
+        val parts = url.substringAfter("://", "").substringAfter('/', "").split('/')
+        val downloadAt = parts.indexOf("download")
+        if (downloadAt >= 0) return parts.getOrNull(downloadAt + 1)?.takeIf { it.isNotBlank() }
+        val itemsAt = parts.indexOf("items")
+        if (itemsAt >= 0) return parts.getOrNull(itemsAt + 1)?.takeIf { it.isNotBlank() }
+        return null
     }
 
     // While a card plays, its bar and time follow the player; the poller
@@ -4038,8 +4340,12 @@ class AiActivity : AppCompatActivity() {
             return
         }
         videoPrevOrientation = requestedOrientation
+        // A locked landscape, not the sensor's: sensor-landscape lets the
+        // accelerometer pick a side as the phone is tilted back upright
+        // on the way out, which flipped the screen back and forth and
+        // relaid the whole chat every time — the "not responding" jank.
         requestedOrientation =
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         runCatching {
             val controller = androidx.core.view.WindowCompat.getInsetsController(
                 window, window.decorView
@@ -4068,13 +4374,27 @@ class AiActivity : AppCompatActivity() {
 
     @Suppress("MagicNumber")
     private fun exitVideoFullscreen() {
-        requestedOrientation = videoPrevOrientation
+        // Back to where the screen was — except a sensor/unspecified
+        // "where" (the usual case), which goes portrait outright: handing
+        // the screen back to the sensor while the phone is still tilted
+        // sideways made it flip between the two orientations as the hand
+        // moved, relayouting the chat on every flip.
+        requestedOrientation = when (videoPrevOrientation) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER ->
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> videoPrevOrientation
+        }
         runCatching {
             androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
                 .show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         }
-        videoPlayerViewRef?.let { playerView ->
-            playerView.layoutParams = LinearLayout.LayoutParams(
+        // Posted like the entry resize, so the shrink lands with the
+        // rotation's relayout instead of fighting it mid-turn.
+        videoPlayerViewRef?.post {
+            videoPlayerViewRef?.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this, 200)
             )
         }
@@ -4088,7 +4408,7 @@ class AiActivity : AppCompatActivity() {
     // (bars, player size) is untouched.
     private fun toggleVideoRotation() {
         val landscape =
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         val portrait = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         val next = if (requestedOrientation == portrait) landscape else portrait
         requestedOrientation = next
@@ -4199,6 +4519,103 @@ class AiActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    // A conversion of an attached file: while it runs, a live progress
+    // bar (registered so the conversion can write to it); when it
+    // finishes, the result file with Open and Share and where it was
+    // saved. All on the phone — the card is the whole interface.
+    @Suppress("MagicNumber")
+    private fun addConverterCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val payload = card.payloadJson
+        when (payload.optString("state", "done")) {
+            "running" -> {
+                val sourceName = payload.optString("sourceName", "this file")
+                cardView.addView(NovaUi.body(
+                    this, "Converting $sourceName on this phone…", 12f,
+                    NovaUi.secondaryText(this)
+                ))
+                val bar = android.widget.ProgressBar(
+                    this, null, android.R.attr.progressBarStyleHorizontal
+                ).apply {
+                    max = 100
+                    progress = payload.optInt("progress")
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+                }
+                val label = NovaUi.body(
+                    this, "${payload.optInt("progress")}%", 12f, NovaUi.secondaryText(this)
+                )
+                if (payload.optString("convertId") == liveConvertId) {
+                    liveConvertBar = bar
+                    liveConvertLabel = label
+                }
+                cardView.addView(bar)
+                cardView.addView(label)
+            }
+            "error" -> cardView.addView(NovaUi.body(
+                this,
+                payload.optString("error", "The conversion could not be finished on this phone."),
+                12f, NovaUi.secondaryText(this)
+            ))
+            else -> {
+                val savedTo = payload.optString("savedTo")
+                val size = payload.optLong("sizeBytes", 0L)
+                cardView.addView(NovaUi.body(
+                    this,
+                    "Saved to $savedTo" + if (size > 0) " (${formatFileSize(size)})" else "",
+                    12f, NovaUi.secondaryText(this)
+                ))
+                val actions = NovaUi.row(this)
+                actions.addView(NovaUi.smallButton(this, "Open") { openConvertedFile(card) })
+                actions.addView(NovaUi.smallButton(this, "Share") { shareConvertedFile(card) })
+                cardView.addView(actions)
+            }
+        }
+        content.addView(cardView)
+    }
+
+    // The converted file in whatever app handles it: its MediaStore URI
+    // with a read grant, so no file path ever leaves the app.
+    private fun openConvertedFile(card: MediaCard) {
+        val uri = card.payloadJson.optString("resultUri").ifBlank { card.streamOrDownloadUrl }
+        val mime = card.payloadJson.optString("resultMime")
+        if (uri.isBlank()) {
+            toast("No file to open.")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(Uri.parse(uri), mime.ifBlank { "*/*" })
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = runCatching { startActivity(intent) }.isSuccess
+        if (!opened) {
+            toast("No app here can open that — find it in ${card.payloadJson.optString("savedTo")}.")
+        }
+    }
+
+    private fun shareConvertedFile(card: MediaCard) {
+        val uri = card.payloadJson.optString("resultUri").ifBlank { card.streamOrDownloadUrl }
+        val mime = card.payloadJson.optString("resultMime")
+        if (uri.isBlank()) {
+            toast("No file to share.")
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND)
+            .setType(mime.ifBlank { "*/*" })
+            .putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching {
+            startActivity(Intent.createChooser(intent, "Share converted file"))
+        }.onFailure { toast("Sharing could not start.") }
+    }
+
+    @Suppress("MagicNumber")
+    private fun formatFileSize(bytes: Long): String = when {
+        bytes >= 1_000_000L -> "%.1f MB".format(bytes / 1_000_000.0)
+        bytes >= 1_000L -> "${bytes / 1_000} KB"
+        else -> "$bytes B"
     }
 
     // A card of a kind this build does not know yet: still worth showing —
@@ -5445,6 +5862,20 @@ class AiActivity : AppCompatActivity() {
         column.addView(NovaUi.body(this,
             "On (the default): wait for the whole reply, then show it once, formatted. " +
                 "Off: replies stream in as they are written, code included.", 13f))
+        val liveSearch = CheckBox(this).apply {
+            text = "Live web search (providers that support it)"
+            isChecked = FeatureStore.liveWebSearch(this@AiActivity)
+            setTextColor(NovaUi.primaryText(this@AiActivity))
+            setOnCheckedChangeListener { _, checked ->
+                FeatureStore.setLiveWebSearch(this@AiActivity, checked)
+            }
+        }
+        column.addView(liveSearch)
+        column.addView(NovaUi.body(this,
+            "On (the default): Gemini, Claude, OpenAI, OpenRouter and Perplexity answers are " +
+                "grounded in live web results, with the sources listed under the reply. " +
+                "Providers without native web search keep Strata's built-in live news " +
+                "lookup instead — the same questions, answered from RSS headlines.", 13f))
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -6143,6 +6574,15 @@ class AiActivity : AppCompatActivity() {
         // The marker lines a media card rides on in a chat reply (one per
         // card): the media system's whole payload, re-parsed on reopen.
         private const val MEDIA_CARD_JSON_MARKER = "MEDIA_CARD_JSON:"
+
+        // An attachment the model itself carries is capped (it rides as
+        // base64/text); media over the cap is still picked, staged for
+        // the on-device converter instead of carried to the model.
+        private const val ATTACH_MAX_MODEL_BYTES = 8_000_000L
+        private val MEDIA_EXTS = setOf(
+            "mp4", "webm", "mov", "mkv", "3gp", "m4v", "mp3", "m4a", "aac",
+            "ogg", "wav", "opus", "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic"
+        )
 
         // Indices into a mediaCardJsonRanges entry: where the marker starts,
         // where the JSON object starts, where it ends.

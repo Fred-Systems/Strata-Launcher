@@ -30,7 +30,8 @@ data class MediaCard(
     val types: Set<String>
         get() = setOf(
             TYPE_AUDIO, TYPE_VIDEO, TYPE_APK, TYPE_EBOOK,
-            TYPE_WALLPAPER, TYPE_SYSTEM_CONTROL, TYPE_LOCAL_FINDER, TYPE_UTILITY
+            TYPE_WALLPAPER, TYPE_SYSTEM_CONTROL, TYPE_LOCAL_FINDER, TYPE_UTILITY,
+            TYPE_CONVERTER
         )
 
     fun toJson(): JSONObject {
@@ -58,6 +59,9 @@ data class MediaCard(
         const val TYPE_SYSTEM_CONTROL = "system_control"
         const val TYPE_LOCAL_FINDER = "local_finder"
         const val TYPE_UTILITY = "utility"
+        // An on-device conversion of a file the user attached in chat:
+        // running (progress), done (result file to open/share) or error.
+        const val TYPE_CONVERTER = "converter_card"
 
         // The utility card's sub-kinds, in payloadJson's "utility" field.
         const val UTIL_WEATHER = "weather"
@@ -88,6 +92,7 @@ data class MediaCard(
             val mediaType = when (rawType) {
                 "music", "song", "songs", "track", "tracks",
                 "radio", "station", "live", "livestream", "stream" -> TYPE_AUDIO
+                "converter", "conversion", "convert" -> TYPE_CONVERTER
                 else -> rawType
             }
             val title = json.optString("title")
@@ -97,7 +102,7 @@ data class MediaCard(
                 title = title,
                 subtitle = json.optString("subtitle"),
                 artworkUrl = json.optString("artworkUrl"),
-                streamOrDownloadUrl = json.optString("streamOrDownloadUrl"),
+                streamOrDownloadUrl = rewriteArchiveUrl(json.optString("streamOrDownloadUrl")),
                 fileExtension = json.optString("fileExtension"),
                 versionName = json.optString("versionName"),
                 packageName = json.optString("packageName"),
@@ -113,5 +118,25 @@ data class MediaCard(
         }
 
         fun maxCards(): Int = MAX_CARDS_PER_MESSAGE
+
+        // An archive.org file served from the item server that happened
+        // to hold it when the link was written (ia904706.us.archive.org,
+        // dn721601.ca.archive.org, ...) is a link with an expiry built
+        // in: those hosts retire, and the card then cannot play. The
+        // download redirector (archive.org/download/<item>/<file>) picks
+        // a live server every time, so any <host>/items/<item>/<file>
+        // link is rewritten to it as the card is read.
+        @Suppress("ReturnCount")
+        fun rewriteArchiveUrl(url: String): String {
+            if (!url.contains(".archive.org/")) return url
+            val path = url.substringAfter(".archive.org/")
+            val itemsAt = path.indexOf("items/")
+            if (itemsAt < 0) return url
+            val rest = path.substring(itemsAt + "items/".length)
+            val identifier = rest.substringBefore('/')
+            val file = rest.substringAfter('/', "")
+            if (identifier.isBlank() || file.isBlank()) return url
+            return "https://archive.org/download/$identifier/$file"
+        }
     }
 }

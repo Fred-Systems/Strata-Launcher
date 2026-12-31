@@ -770,10 +770,19 @@ object MediaSearch {
         }
         val query = cleanMediaQuery(text, "video", "videos", "movie", "movies", "trailer", "clip", "clips")
         if (query.isBlank()) return null
-        val hit = MediaFetchers.searchVideo(query) ?: return null
+        // One search across every open provider, length-matched to the
+        // ask ("full movie" wants an hour-plus, a clip wants short):
+        // up to three verified cards, so the choice is between links
+        // that play, never dead ones.
+        val hits = MediaFetchers.searchVideos(query, VideoDurationType.fromText(t))
+        if (hits.isEmpty()) return null
         return MediaSearchResult(
-            "Here's a video — play it here, or watch it full screen.",
-            listOf(hit)
+            if (hits.size == 1) {
+                "Here's a video — play it here, or watch it full screen."
+            } else {
+                "Here are a few videos — play one here, or watch it full screen."
+            },
+            hits
         )
     }
 }

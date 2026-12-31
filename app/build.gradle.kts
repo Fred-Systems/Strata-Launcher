@@ -12,6 +12,22 @@ plugins {
 // everything kept out of the repo; the project root also works) with
 // storeFile, storePassword, keyAlias and keyPassword. Every tester APK, GitHub
 // release and Play upload must carry this one key, or installs can't update.
+// Optional developer keys for the open-content video providers that need
+// one (Europeana, Vimeo), kept out of the repo in local.properties or
+// local/dev.properties. Blank means those providers quietly skip
+// themselves; every other source needs no key at all.
+val devProperties = Properties().apply {
+    listOf("local.properties", "local/dev.properties")
+        .map(rootProject::file)
+        .filter { it.exists() }
+        .forEach { file -> file.inputStream()?.use(::load) }
+}
+
+fun devBuildConfigValue(name: String): String =
+    "\"" + devProperties.getProperty(name, "")
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"") + "\""
+
 // Without the file, release builds come out unsigned.
 val keystoreProperties = Properties().apply {
     listOf("local/keystore.properties", "keystore.properties")
@@ -28,8 +44,10 @@ android {
         applicationId = "com.fredsystems.strata"
         minSdk = 28
         targetSdk = 36
-        versionCode = 83
-        versionName = "v0.4.47"
+        versionCode = 84
+        versionName = "v0.4.48"
+        buildConfigField("String", "EUROPEANA_API_KEY", devBuildConfigValue("europeanaApiKey"))
+        buildConfigField("String", "VIMEO_ACCESS_TOKEN", devBuildConfigValue("vimeoAccessToken"))
         // For app/src/androidTest (SmokeTest): read its warning before
         // running it on a phone in use.
         testInstrumentationRunner = "com.supernova.launcher.LauncherTestRunner"
@@ -69,6 +87,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 
     // The app's language can be picked in Android's settings (13 and later),
@@ -201,9 +220,12 @@ dependencies {
     implementation(libs.androidx.fragment.ktx)
 
     // Media cards in the AI chat: inline audio/video playback (Media3
-    // ExoPlayer + its PlayerView) and on-device QR generation (ZXing core).
+    // ExoPlayer + its PlayerView), on-device conversion of attached files
+    // (Media3 Transformer + effects), and QR generation (ZXing core).
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.ui)
+    implementation(libs.media3.transformer)
+    implementation(libs.media3.effect)
     implementation(libs.zxing.core)
 
     // Installs the baseline profile on devices that take one (API 28+), so a

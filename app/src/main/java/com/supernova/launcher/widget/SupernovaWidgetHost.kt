@@ -201,7 +201,11 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     }
 
     override fun setClipToOutline(clip: Boolean) {
-        if (pinned && !clip) return
+        // While pinned the dispatchDraw mask owns the shape; the
+        // framework's own enforcement calls (some ROMs clip aliased,
+        // which is a cut no later drawing can undo) are turned away.
+        // applyCornerClip writes through super directly.
+        if (pinned) return
         super.setClipToOutline(clip)
     }
 
@@ -223,7 +227,11 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private fun applyCornerClip() {
         if (pinned) {
             super.setOutlineProvider(outline)
-            super.setClipToOutline(true)
+            // ClipToOutline stays OFF on purpose: the dispatchDraw mask
+            // is the single source of the shape. An outline clip that
+            // this ROM renders aliased would cut the content before the
+            // (smooth) mask ever sees it.
+            super.setClipToOutline(false)
             invalidateOutline()
         } else {
             super.setOutlineProvider(ViewOutlineProvider.BACKGROUND)
@@ -246,13 +254,85 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private val plateFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val plateStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
-    // The anti-aliased round-rect used to mask a plate-less (third-party)
-    // widget's content into the same smooth corner a Strata widget's plate
-    // draws. DST_IN keeps what is inside the rect and erases the rest; the
-    // paint's anti-aliasing is what makes the edge as smooth as the plate
-    // instead of the hard cut a path clip leaves.
-    private val cornerMask = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // The rounded-corner mask, composited on a software bitmap: the
+    // widget's content renders into an offscreen bitmap, is kept only
+    // inside an anti-aliased round rect (PorterDuff SRC_IN against a
+    // round-rect mask bitmap), and blitted out. Bitmap compositing is
+    // the one rounding every canvas honours smoothly — outline clips
+    // and hardware layer blends are exactly what modified ROMs render
+    // aliased (the staircase "cut" corners) or not at all, across three
+    // attempts now. Applies to every widget with a radius in effect,
+    // Strata's own plates included.
+    private var cornerContentBitmap: android.graphics.Bitmap? = null
+    private var cornerMaskBitmap: android.graphics.Bitmap? = null
+    private var cornerMaskCanvas: Canvas? = null
+    private var maskWidth = 0
+    private var maskHeight = 0
+    private var maskRadius = -1f
+    private var maskInsetX = -1f
+    private var maskInsetY = -1f
+
+    private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN)
+    }
+    private val maskFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
+        style = Paint.Style.FILL
+    }
+
+    private fun obtainContentBitmap(w: Int, h: Int): android.graphics.Bitmap {
+        val existing = cornerContentBitmap
+        if (existing != null && existing.width == w && existing.height == h) {
+            existing.eraseColor(android.graphics.Color.TRANSPARENT)
+            return existing
+        }
+        existing?.recycle()
+        val created = android.graphics.Bitmap.createBitmap(
+            w, h, android.graphics.Bitmap.Config.ARGB_8888
+        )
+        cornerContentBitmap = created
+        return created
+    }
+
+    private fun obtainMask(
+        w: Int, h: Int, inset: CardInset, radius: Float
+    ): android.graphics.Bitmap {
+        val stale = cornerMaskBitmap == null || maskWidth != w || maskHeight != h ||
+            maskRadius != radius || maskInsetX != inset.x || maskInsetY != inset.y
+        if (stale) {
+            cornerMaskBitmap?.recycle()
+            val created = android.graphics.Bitmap.createBitmap(
+                w, h, android.graphics.Bitmap.Config.ARGB_8888
+            )
+            cornerMaskBitmap = created
+            cornerMaskCanvas = Canvas(created)
+            maskWidth = w
+            maskHeight = h
+            maskRadius = radius
+            maskInsetX = inset.x
+            maskInsetY = inset.y
+        }
+        val maskCanvas = cornerMaskCanvas!!
+        maskCanvas.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        val left = if (inset.inUse) inset.x else 0f
+        val top = if (inset.inUse) inset.y else 0f
+        val right = if (inset.inUse) w - inset.x else w.toFloat()
+        val bottom = if (inset.inUse) h - inset.y else h.toFloat()
+        maskCanvas.drawRoundRect(left, top, right, bottom, radius, radius, maskFill)
+        return cornerMaskBitmap!!
+    }
+
+    // A surface child (camera preview, video) cannot be drawn into a
+    // bitmap; its widget keeps the plain path and whatever shape the
+    // ROM gives it.
+    @Suppress("ReturnCount")
+    private fun hasSurfaceChild(view: View): Boolean {
+        if (view is android.view.SurfaceView || view is android.view.TextureView) return true
+        if (view !is ViewGroup) return false
+        for (i in 0 until view.childCount) {
+            if (hasSurfaceChild(view.getChildAt(i))) return true
+        }
+        return false
     }
 
     // The radius in effect: the card inset's while it lasts, zero for a
@@ -264,25 +344,33 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         else -> cornerRadiusPx
     }
 
+    @Suppress("CyclomaticComplexMethod")
     override fun dispatchDraw(canvas: Canvas) {
-        if (plate.draw && !squareCorners && !cardInset.inUse) drawPlate(canvas)
+        val inset = cardInset
         val radius = effectiveCornerPx().coerceAtMost(minOf(width, height) / 2f)
-        // A Strata widget's own plate is already a smooth rounded card, and
-        // the outline clips its content; a plate-less widget has neither on
-        // a ROM that drops the outline, so its content is masked here into
-        // the same shape — drawn into a layer, then erased outside an
-        // anti-aliased round rect. A drawing operation every canvas honours,
-        // and smooth rather than cut.
-        val hasArea = width > 0 && height > 0
-        if (hasArea && !plate.draw && radius > 0f) {
-            val layer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+        val needsMask = width > 0 && height > 0 &&
+            width <= MAX_MASK_PX && height <= MAX_MASK_PX &&
+            (radius > 0f || inset.inUse) && !hasSurfaceChild(this)
+        if (!needsMask) {
+            if (plate.draw && !squareCorners && !inset.inUse) drawPlate(canvas)
             super.dispatchDraw(canvas)
-            cornerMask.xfermode =
-                android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
-            canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, cornerMask)
-            cornerMask.xfermode = null
-            canvas.restoreToCount(layer)
-        } else {
+            return
+        }
+        // Through the bitmap: plate (when drawn) and content render into
+        // it, the mask keeps only the round rect, and the result blits
+        // out — smooth on any canvas, hardware or not. Guarded: a bitmap
+        // the phone cannot allocate falls back to the plain draw rather
+        // than taking the launcher down with it.
+        val drawn = runCatching {
+            val content = obtainContentBitmap(width, height)
+            val contentCanvas = Canvas(content)
+            if (plate.draw && !squareCorners && !inset.inUse) drawPlate(contentCanvas)
+            super.dispatchDraw(contentCanvas)
+            contentCanvas.drawBitmap(obtainMask(width, height, inset, radius), 0f, 0f, maskPaint)
+            canvas.drawBitmap(content, 0f, 0f, null)
+        }.isSuccess
+        if (!drawn) {
+            if (plate.draw && !squareCorners && !inset.inUse) drawPlate(canvas)
             super.dispatchDraw(canvas)
         }
     }
@@ -780,6 +868,9 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         const val APPS_DRAG_SCALE = 1.15f
         // How far (in dp) a held finger may wander and stay a hold.
         const val APPS_HOLD_DRIFT_DP = 28f
+        // Above this a widget is drawn straight (a full-screen picture
+        // widget's mask bitmap would outweigh the drawing it saves).
+        const val MAX_MASK_PX = 2048
     }
 }
 

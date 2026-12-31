@@ -502,6 +502,12 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             }
             without.add(insertAt, moving)
             FeatureStore.setAppsAreaApps(context, widgetId, without)
+            // Redraw now: the saved order alone changed nothing on
+            // screen until some later update happened by — which is why
+            // a drag-swap looked like it did nothing (and later, when a
+            // redraw finally landed, like places had switched on their
+            // own). Every caller gets the refresh from here.
+            refresh(context, widgetId)
             return true
         }
 

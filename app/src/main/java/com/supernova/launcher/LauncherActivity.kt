@@ -939,6 +939,9 @@ class LauncherActivity :
         com.supernova.launcher.ui.DialogDims.drawDims(theme)
         liveLaunchers.removeAll { it.get() == null }
         liveLaunchers += java.lang.ref.WeakReference(this)
+        // The orientation widget's last choice holds across launches.
+        com.supernova.launcher.features.FeatureStore.launcherOrientation(this)
+            .takeIf { it != Int.MIN_VALUE }?.let { requestedOrientation = it }
         window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         viewModel.onDisplayDensity(resources.displayMetrics.densityDpi)
         viewModel.onLanguage(resources.configuration.locales.toLanguageTags())
@@ -7577,6 +7580,10 @@ class LauncherActivity :
         // Every live launcher activity, for closeOtherLaunchers. Main thread
         // only.
         private val liveLaunchers = mutableListOf<java.lang.ref.WeakReference<LauncherActivity>>()
+
+        // The newest live launcher, for the orientation widget's tap.
+        fun frontLauncher(): LauncherActivity? =
+            liveLaunchers.lastOrNull { it.get() != null }?.get()
 
         // Settings' Add card → Widget: pick and bind one onto a new feed card.
         const val EXTRA_ADD_FEED_WIDGET = "extra_add_feed_widget"

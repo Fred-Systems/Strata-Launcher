@@ -162,6 +162,7 @@
     <string name="usage_stats_row_subtitle">Opens the usage statistics screen</string>
     <string name="widget_notifications_desc">Your notifications, all of them, scrollable</string>
     <string name="widget_quick_tiles_desc">The phone\'s switches as a widget: choose which and their order</string>
+    <string name="widget_orientation_desc">Screen orientation: tap to turn the home screen portrait, landscape, reversed or automatic</string>
     <string name="widget_world_clock_desc">Clocks around the world: choose the cities</string>
     <string name="widget_world_clock_empty">Tap to pick cities</string>
     <string name="widget_carousel_desc">Your apps flipping past, one by one</string>
