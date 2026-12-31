@@ -1658,7 +1658,11 @@ class LauncherActivity :
         if (!::binding.isInitialized) return
         val safeContext = applicationContext
         val aiHidden = com.supernova.launcher.features.FeatureStore.aiHiddenBySafe(safeContext)
-        val showAi = prefs.showCornerButtons && prefs.aiEnabled && !aiHidden && prefs.cornerAiShown
+        val aiDeleted = com.supernova.launcher.features.BuiltInApps.isDeleted(
+            safeContext, com.supernova.launcher.features.BuiltInApps.AI
+        )
+        val showAi = prefs.showCornerButtons && prefs.aiEnabled && !aiHidden &&
+            !aiDeleted && prefs.cornerAiShown
         binding.cornerAiButton.visibility = if (showAi) View.VISIBLE else View.GONE
         // While Safe Mode is locked there is no Safe button to tap: the
         // only way out is the code typed into search.
@@ -1810,7 +1814,15 @@ class LauncherActivity :
         // feature is on, written to the user's topic or interests and news.
         if (viewModel.state.value.prefs.aiFeedEnabled) {
             val lastPost = com.supernova.launcher.features.FeatureStore.posts(this).firstOrNull()
-            if (lastPost == null || System.currentTimeMillis() - lastPost.ts > 20L * 3600 * 1000) {
+            // After a failed write, retry at most once an hour: with no
+            // post saved and no record of the attempt, every resume used
+            // to launch the whole generation again (and fail again).
+            val lastFailure = com.supernova.launcher.features.FeatureStore.feedLastFailureAt(this)
+            val retryDue = lastFailure <= 0L ||
+                System.currentTimeMillis() - lastFailure > FEED_FAILURE_RETRY_MS
+            if (retryDue &&
+                (lastPost == null || System.currentTimeMillis() - lastPost.ts > 20L * 3600 * 1000)
+            ) {
                 lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     val prefs = viewModel.state.value.prefs
                     val memory = com.supernova.launcher.features.FeatureStore.memory(this@LauncherActivity)
@@ -1871,8 +1883,14 @@ class LauncherActivity :
                         append("image, or a source/link line in it — the picture is attached separately, ")
                         append("so the post must not end with a URL.")
                     }
-                    val raw = com.supernova.launcher.features.AiEngine.askOnce(this@LauncherActivity, prompt)
-                        .getOrNull() ?: return@launch
+                    val raw = com.supernova.launcher.features.AiEngine.askOnce(
+                        this@LauncherActivity, prompt, allowLiveSearch = false
+                    ).getOrNull()
+                    if (raw == null) {
+                        com.supernova.launcher.features.FeatureStore
+                            .setFeedLastFailureAt(this@LauncherActivity, System.currentTimeMillis())
+                        return@launch
+                    }
                     val (title, body) = com.supernova.launcher.features.AiEngine.parsePost(raw, "Feed post")
                     val imageLine = raw.lineSequence().firstOrNull { it.startsWith("IMAGE:") }
                         ?.removePrefix("IMAGE:")?.trim().orEmpty()
@@ -1887,6 +1905,8 @@ class LauncherActivity :
                         title, body, imageLine.ifBlank { title }, imageUrl = imageUrl
                     )
                     com.supernova.launcher.features.FeatureStore.addPost(this@LauncherActivity, post)
+                    com.supernova.launcher.features.FeatureStore
+                        .setFeedLastFailureAt(this@LauncherActivity, 0L)
                     com.supernova.launcher.features.FeatureStore
                         .attachPostImage(this@LauncherActivity, post)
                 }
@@ -4794,6 +4814,7 @@ class LauncherActivity :
     // after Hide, which takes the app out of it, and after a shortcut the
     // menu opens if the Close folder when launching setting is on, as after
     // the card's own launches.
+    @Suppress("CyclomaticComplexMethod", "LongMethod")
     private fun showDrawerItemMenu(
         anchor: View,
         app: LaunchableApp,
@@ -4823,6 +4844,19 @@ class LauncherActivity :
             viewModel.appCatalog().openAppInfo(app.packageName, app.className, app.userSerial)
         }
         addNovaAppLockRows(menu, app)
+        // Strata's own deletable built-ins, here too (the drawer entry
+        // is how most of them are reached): permanently, after warning.
+        com.supernova.launcher.features.BuiltInApps
+            .deletableFor(this, app.packageName, app.className)
+            ?.let { builtIn ->
+                menu.addRow(
+                    "Delete ${builtIn.label} permanently…",
+                    R.drawable.ic_menu_remove_item
+                ) {
+                    source?.dismiss()
+                    confirmDeleteBuiltIn(builtIn)
+                }
+            }
         if (PopupExtraRow.UNINSTALL in extras) {
             val catalog = viewModel.appCatalog()
             val system = SystemApps.isSystem(this, app.packageName, catalog.userForSerial(app.userSerial)) == true
@@ -5265,6 +5299,23 @@ class LauncherActivity :
                 if (item.itemType == ItemType.APP && !locked) {
                     item.toLaunchableApp()?.let { app -> addNovaAppLockRows(menu, app) }
                 }
+                // Strata's own deletable built-ins (AI, Notes, Gallery,
+                // Files, Camera): gone for good, after a plain warning.
+                // Settings and the Phone settings are never offered this.
+                if (item.itemType == ItemType.APP && !locked) {
+                    item.toLaunchableApp()?.let { app ->
+                        com.supernova.launcher.features.BuiltInApps
+                            .deletableFor(this, app.packageName, app.className)
+                            ?.let { builtIn ->
+                                menu.addRow(
+                                    "Delete ${builtIn.label} permanently…",
+                                    R.drawable.ic_menu_remove_item
+                                ) {
+                                    confirmDeleteBuiltIn(builtIn)
+                                }
+                            }
+                    }
+                }
                 menu.addRow(getString(R.string.edit), R.drawable.ic_menu_edit) {
                     showItemEditSheet(item, allowSwipe = !locked)
                 }
@@ -5298,6 +5349,36 @@ class LauncherActivity :
 
         menu.show(anchor, menuTouchX)
         return menu
+    }
+
+    // Permanently deleting one of Strata's own built-in apps (AI, Notes,
+    // Gallery, Files, Camera), after saying plainly that there is no
+    // undo: its screens are disabled for good and what it stored is
+    // wiped — for AI, every chat and every AI setting with it.
+    private fun confirmDeleteBuiltIn(builtIn: com.supernova.launcher.features.BuiltInApps.BuiltIn) {
+        val what = when (builtIn.id) {
+            com.supernova.launcher.features.BuiltInApps.AI ->
+                "Strata AI, every chat it holds and every AI setting (keys, model, " +
+                    "memory, soul) are permanently deleted from this phone. There is no undo."
+            com.supernova.launcher.features.BuiltInApps.NOTES ->
+                "Notes and every note in it are permanently deleted from this phone. " +
+                    "There is no undo."
+            else ->
+                "${builtIn.label} is permanently removed from this phone. There is no undo. " +
+                    "(Your own photos and files are not touched.)"
+        }
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("Delete ${builtIn.label} permanently?")
+            .setMessage(what)
+            .setPositiveButton("Delete permanently") { _, _ ->
+                com.supernova.launcher.features.BuiltInApps.delete(this, builtIn)
+                if (builtIn.id == com.supernova.launcher.features.BuiltInApps.AI) {
+                    refreshCornerButtons(effectivePrefs(viewModel.state.value.prefs))
+                }
+                Toast.makeText(this, "${builtIn.label} deleted.", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // Large icon / Normal icon, for an icon or folder on the desktop: a large
@@ -7573,6 +7654,8 @@ class LauncherActivity :
 
     companion object {
         private const val LISTENER_REBIND_CHECK_MS = 5000L
+        // How long after a failed feed-post write the next attempt waits.
+        private const val FEED_FAILURE_RETRY_MS = 3600_000L
         // How often the "another launcher is home" card may show, at most.
         private const val HOME_LOST_PROMPT_MS = 10 * 60 * 1000L
         private const val STATE_PAGE = "workspace_page"

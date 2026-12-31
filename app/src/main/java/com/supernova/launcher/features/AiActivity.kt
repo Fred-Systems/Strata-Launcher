@@ -160,6 +160,12 @@ class AiActivity : AppCompatActivity() {
     // playback failure, so a dead server is retried once, not forever.
     private val mediaRetryUrls = HashSet<String>()
 
+    // What the playing card actually is, for the last-resort recovery:
+    // when a stream will not play at all (the whole archive item gone),
+    // the title is searched again and a living copy played instead.
+    private var activeMediaTitle: String? = null
+    private var activeMediaIsVideo: Boolean = false
+
     private class AudioCardUi(
         val playButton: TextView,
         val wave: MediaWaveView,
@@ -856,7 +862,15 @@ class AiActivity : AppCompatActivity() {
             val provider = AiProvider.of(FeatureStore.providerId(context))
             val key = FeatureStore.apiKey(context, provider.name)
             val models = AiClient.fetchModels(context, provider, key).getOrNull().orEmpty()
-            val first = models.firstOrNull() ?: return@launch
+            // Gemini: the first FREE-tier model, not just the first
+            // listed — the API's order happily puts paid-only models
+            // first, and a free key picked onto one is refused (429).
+            val first = if (provider == AiProvider.GEMINI) {
+                models.firstOrNull { AiClient.geminiTier(it) == ModelTier.FREE }
+                    ?: models.firstOrNull()
+            } else {
+                models.firstOrNull()
+            } ?: return@launch
             // The user may have picked one while the fetch was in flight.
             if (FeatureStore.model(context).isNotBlank()) return@launch
             FeatureStore.setModel(context, first)
@@ -2481,6 +2495,7 @@ class AiActivity : AppCompatActivity() {
     // the RSS lookup that stands in for providers without one.
     private fun nativeSearchActive(): Boolean =
         FeatureStore.liveWebSearch(this) &&
+            !FeatureStore.geminiGroundingUnavailable(this) &&
             AiClient.supportsNativeSearch(AiProvider.of(FeatureStore.providerId(this)))
 
     // "Continue": the last assistant message picks up where it stopped.
@@ -4201,6 +4216,8 @@ class AiActivity : AppCompatActivity() {
         }
         val player = ensurePlayer()
         mediaActiveUrl = url
+        activeMediaTitle = card.title
+        activeMediaIsVideo = false
         errorLabel?.visibility = View.GONE
         playButton.text = "Loading…"
         wave.active = true
@@ -4262,13 +4279,56 @@ class AiActivity : AppCompatActivity() {
                         player.prepare()
                         player.playWhenReady = wasReady
                     } else {
-                        showMediaError()
+                        retryMediaByTitle(player, url, wasReady)
                     }
                 }
             }
             return
         }
+        val current = mediaActiveUrl
+        if (player != null && current != null) {
+            retryMediaByTitle(player, current, player.playWhenReady)
+            return
+        }
         showMediaError()
+    }
+
+    // Last resort for a stream that will not play: search its title
+    // again and play what the fetchers verify this time — a whole
+    // archive item can be gone while a living copy sits elsewhere.
+    // Once per title, so a genuinely missing file still ends in the
+    // card's own error line rather than a loop.
+    private fun retryMediaByTitle(player: ExoPlayer, failedUrl: String, wasReady: Boolean) {
+        val title = activeMediaTitle?.takeIf { it.isNotBlank() }
+        if (title == null || !mediaRetryUrls.add("title:$title")) {
+            showMediaError()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val fresh = titleMediaUrl(title, activeMediaIsVideo)
+            withContext(Dispatchers.Main) {
+                if (!fresh.isNullOrBlank() && fresh != failedUrl && mediaActiveUrl == failedUrl) {
+                    mediaActiveUrl = fresh
+                    player.setMediaItem(MediaItem.fromUri(fresh))
+                    player.prepare()
+                    player.playWhenReady = wasReady
+                } else {
+                    showMediaError()
+                }
+            }
+        }
+    }
+
+    // A verified playable URL re-found by title (the recovery path for
+    // both playback and download when the card's own link is dead).
+    private fun titleMediaUrl(title: String, isVideo: Boolean): String? {
+        val candidate = if (isVideo) {
+            MediaFetchers.searchVideos(title).firstOrNull()?.streamOrDownloadUrl
+        } else {
+            MediaFetchers.searchMusic(title)?.streamUrl
+                ?.let { MediaFetchers.resolveFreshUrl(it) }
+        } ?: return null
+        return candidate.takeIf { MediaFetchers.probePlayable(it, video = isVideo) }
     }
 
     private fun showMediaError() {
@@ -4378,7 +4438,7 @@ class AiActivity : AppCompatActivity() {
     // (and the controller's own) for landscape immersive playback, a Rotate
     // button that turns the screen sideways, Download, and an Open fallback
     // when the codec defeats the player. Starting it stands the audio card down.
-    @Suppress("MagicNumber")
+    @Suppress("MagicNumber", "LongMethod")
     private fun addVideoCard(content: LinearLayout, card: MediaCard) {
         val cardView = mediaCardShell(card, artworkPx = 0)
         val url = card.streamOrDownloadUrl
@@ -4401,6 +4461,8 @@ class AiActivity : AppCompatActivity() {
         videoPlayerViewRef = playerView
         val player = ensurePlayer()
         mediaActiveUrl = url
+        activeMediaTitle = card.title
+        activeMediaIsVideo = true
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         playerView.setPlayer(player)
@@ -4618,7 +4680,20 @@ class AiActivity : AppCompatActivity() {
             val isVideo = card.mediaType == MediaCard.TYPE_VIDEO
             val fresh = withContext(Dispatchers.IO) {
                 val resolved = MediaFetchers.resolveFreshUrl(card.streamOrDownloadUrl)
-                if (MediaFetchers.probePlayable(resolved, video = isVideo)) resolved else null
+                when {
+                    MediaFetchers.probePlayable(resolved, video = isVideo) -> resolved
+                    else -> {
+                        // The card's link is dead (the archive item/server
+                        // behind it gone): aim at a working alternate
+                        // server, then at a living copy found by title.
+                        val reaimed = freshArchiveUrl(resolved)
+                        if (reaimed != null && MediaFetchers.probePlayable(reaimed, video = isVideo)) {
+                            reaimed
+                        } else {
+                            titleMediaUrl(card.title, isVideo)
+                        }
+                    }
+                }
             }
             withContext(Dispatchers.Main) {
                 if (fresh == null) {
@@ -4626,9 +4701,14 @@ class AiActivity : AppCompatActivity() {
                     return@withContext
                 }
                 val ok = enqueueMediaDownload(fresh, name, downloadDirFor(card), mime, card.title)
+                val foundCopy = fresh != card.streamOrDownloadUrl
+                val copyNote = if (foundCopy) " (a living copy was found)" else ""
                 toast(
-                    if (ok) "Downloading $name — the notification tracks it."
-                    else "Could not start the download."
+                    if (ok) {
+                        "Downloading $name$copyNote — the notification tracks it."
+                    } else {
+                        "Could not start the download."
+                    }
                 )
             }
         }
@@ -5985,10 +6065,13 @@ class AiActivity : AppCompatActivity() {
         }
         column.addView(liveSearch)
         column.addView(NovaUi.body(this,
-            "On (the default): Gemini, Claude, OpenAI, OpenRouter and Perplexity answers are " +
-                "grounded in live web results, with the sources listed under the reply. " +
-                "Providers without native web search keep Strata's built-in live news " +
-                "lookup instead — the same questions, answered from RSS headlines.", 13f))
+            "Per provider, and on by default — except Gemini, which starts OFF: free-tier " +
+                "Gemini keys cannot use Google Search grounding at all (it needs billing on " +
+                "the API project; a Google AI Pro subscription alone does not unlock it), so " +
+                "Gemini answers come from Strata's RSS news lookup until you turn Gemini's " +
+                "switch on. Claude, OpenAI, OpenRouter and Perplexity ground their answers in " +
+                "live web results when this is on, sources listed under the reply. Either way " +
+                "this switch applies to the provider in use right now.", 13f))
         val voiceMode = NovaUi.button(this,
             "Voice input: ${com.supernova.launcher.ui.VoiceInput.modeLabel(this)}") {
             val modes = listOf(
@@ -6192,7 +6275,8 @@ class AiActivity : AppCompatActivity() {
             val title = AiEngine.askOnce(
                 this@AiActivity,
                 "Give this conversation a short title of at most five words. " +
-                    "Reply with the title only, no quotes.\n\nUser: ${firstUser.take(400)}"
+                    "Reply with the title only, no quotes.\n\nUser: ${firstUser.take(400)}",
+                allowLiveSearch = false
             ).getOrNull()?.trim()?.lineSequence()?.firstOrNull()?.take(48)
             if (title.isNullOrBlank()) return@launch
             withContext(Dispatchers.Main) {
@@ -6424,6 +6508,15 @@ class AiActivity : AppCompatActivity() {
                 "1) Open Google AI Studio. 2) Sign in with a Google account. 3) Tap Get API key.\n" +
                 "4) Create API key. 5) Copy it (it starts AIza...) and paste it here under Gemini (Google).",
             13f, NovaUi.primaryText(this)))
+        column.addView(NovaUi.body(this,
+            "One catch: Google Search grounding (live web search) is NOT on the free tier — " +
+                "its limit there is 0, so grounded calls are refused. Grounding needs billing " +
+                "enabled on the API project in AI Studio (Paid Tier 1); a Google AI Pro " +
+                "subscription alone does not unlock it. That is why live search starts OFF " +
+                "for Gemini here: with it off, news and prices use Strata's built-in RSS lookup " +
+                "instead, which needs no key at all. Paid key? Turn Gemini's switch on in AI " +
+                "settings and Strata re-tests it.",
+            13f))
         column.addView(NovaUi.button(this, "Open the Gemini key page") {
             runCatching {
                 startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://aistudio.google.com/app/apikey")))
@@ -6448,10 +6541,32 @@ class AiActivity : AppCompatActivity() {
     private fun showModelPicker(provider: AiProvider, models: List<String>) {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val current = AiClient.defaultModel(provider, FeatureStore.model(this))
-        models.take(120).forEach { model ->
-            val label = if (model == current) "* $model" else model
+        // Gemini: free-tier models first, every row labelled with its
+        // tier (Google's API carries no pricing, so the tiers are the
+        // curated table in AiProviders — unknown stays unknown).
+        val ordered = if (provider == AiProvider.GEMINI) {
+            column.addView(NovaUi.body(this,
+                "Free-tier models first. Paid-only models need billing on the API project — " +
+                    "a free key is refused there.", 12f))
+            models.sortedWith(compareBy { AiClient.geminiTierRank(it) })
+        } else {
+            models
+        }
+        ordered.take(120).forEach { model ->
+            val tierSuffix = if (provider == AiProvider.GEMINI) {
+                " · ${AiClient.geminiTierLabel(model)}"
+            } else {
+                ""
+            }
+            val label = (if (model == current) "* " else "") + model + tierSuffix
             column.addView(NovaUi.smallButton(this, label) {
                 FeatureStore.setModel(this, model); refreshHeader(); toast("Model set to $model.")
+                if (provider == AiProvider.GEMINI &&
+                    AiClient.geminiTier(model) == ModelTier.PAID
+                ) {
+                    toast("$model is paid-only: a free Gemini key will be refused (429). " +
+                        "Pick a free-tier model above unless your project has billing.")
+                }
             })
         }
         dialog("Live models from ${provider.label}", column)

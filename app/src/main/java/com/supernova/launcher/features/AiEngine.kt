@@ -105,7 +105,10 @@ object AiEngine {
         // Live partial text while the model writes (streaming), accumulated
         // each callback. Null (or the final-only setting) means the reply
         // simply arrives whole, as before.
-        onPartial: ((String) -> Unit)? = null
+        onPartial: ((String) -> Unit)? = null,
+        // False for Strata's own internal asks (titles, feed posts):
+        // they never ride on live web search.
+        allowLiveSearch: Boolean = true
     ): Result<String> {
         val base = userText.trim()
         // An attached text file rides along as text; an image goes as an
@@ -218,7 +221,8 @@ object AiEngine {
         ) {
             AiClient.chatStream(
                 context, provider, key, FeatureStore.model(context),
-                systemPrompt(context, useMemory), messages, onPartial
+                systemPrompt(context, useMemory), messages, onPartial,
+                allowLiveSearch = allowLiveSearch
             ).getOrNull()
         } else {
             null
@@ -228,7 +232,7 @@ object AiEngine {
         // a long answer still completes. Leaving the chat cancels the wait.
         val result = streamed?.let { Result.success(it) } ?: AiClient.chat(
             context, provider, key, FeatureStore.model(context), systemPrompt(context, useMemory), messages,
-            autoResume = true
+            autoResume = true, allowLiveSearch = allowLiveSearch
         )
         if (result.isSuccess && saveMemory && useMemory) {
             learnFacts(context, trimmed, result.getOrThrow())
@@ -252,7 +256,8 @@ object AiEngine {
             val out = AiClient.chat(
                 context, provider, key, FeatureStore.model(context),
                 "You extract memory facts. Reply with lines of facts or NONE.",
-                listOf(AiMessage("user", ask))
+                listOf(AiMessage("user", ask)),
+                allowLiveSearch = false
             ).getOrNull() ?: return
             val lines = out.lineSequence().map { it.trim().removePrefix("-").trim() }
                 .filter { it.isNotBlank() && !it.equals("NONE", true) && it.length > 3 }
@@ -318,8 +323,11 @@ object AiEngine {
 
     // A one-shot background ask (scheduled tasks, feed writing): returns the
     // text without touching any chat.
-    suspend fun askOnce(context: Context, prompt: String, useMemory: Boolean = true): Result<String> =
-        reply(context, emptyList(), prompt, useMemory, saveMemory = false)
+    suspend fun askOnce(
+        context: Context, prompt: String, useMemory: Boolean = true,
+        allowLiveSearch: Boolean = true
+    ): Result<String> =
+        reply(context, emptyList(), prompt, useMemory, saveMemory = false, allowLiveSearch = allowLiveSearch)
 
     // How many avatar options the user asked for ("give me a few options",
     // "3 avatars", "both"): one by default, capped at four cards.

@@ -341,7 +341,7 @@ object AgentEngine {
         // blip instead of abandoning it mid-way.
         val raw = AiClient.chat(
             context, provider, key, FeatureStore.model(context), system, listOf(AiMessage("user", prompt)),
-            autoResume = true
+            autoResume = true, allowLiveSearch = false
         ).getOrElse { throw it }
         val start = raw.indexOf('{')
         val end = raw.lastIndexOf('}')

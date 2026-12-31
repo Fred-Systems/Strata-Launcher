@@ -128,7 +128,9 @@ object MediaConverter {
     // One Media3 Transformer run: the edited item (video stripped,
     // clipped and/or scaled as asked) encoded to a cache file, progress
     // polled for the card's bar, then published to its public folder.
-    @Suppress("CyclomaticComplexMethod", "LongParameterList")
+    @Suppress(
+        "CyclomaticComplexMethod", "LongParameterList", "TooGenericExceptionCaught", "LongMethod"
+    )
     private suspend fun transform(
         context: Context,
         request: Request,
@@ -171,9 +173,16 @@ object MediaConverter {
         // one dedicated thread's handler.
         val thread = android.os.HandlerThread("media-convert").apply { start() }
         val handler = android.os.Handler(thread.looper)
-        try {
-            suspendCancellableCoroutine<Unit> { cont ->
-                handler.post {
+        suspendCancellableCoroutine<Unit> { cont ->
+            // The thread is quit by whichever ending the run reaches
+            // (completed / error / start refused / cancelled) — never
+            // eagerly, which could strand the encoding mid-flight.
+            cont.invokeOnCancellation { thread.quitSafely() }
+            handler.post {
+                // Everything on this thread is guarded: an uncaught
+                // throw here (build/start refusing on this ROM) killed
+                // the whole app instead of failing the conversion card.
+                try {
                     val transformer = Transformer.Builder(context)
                         .setLooper(thread.looper)
                         .apply {
@@ -181,6 +190,7 @@ object MediaConverter {
                             addListener(object : Transformer.Listener {
                                 override fun onCompleted(composition: Composition, result: ExportResult) {
                                     if (cont.isActive) cont.resume(Unit)
+                                    thread.quitSafely()
                                 }
 
                                 override fun onError(
@@ -193,6 +203,7 @@ object MediaConverter {
                                             IllegalStateException("Conversion failed: ${exception.message}")
                                         )
                                     }
+                                    thread.quitSafely()
                                 }
                             })
                         }
@@ -216,10 +227,16 @@ object MediaConverter {
                         handler.post { runCatching { transformer.cancel() } }
                     }
                     transformer.start(edited, outFile.absolutePath)
+                } catch (e: RuntimeException) {
+                    com.supernova.launcher.Diagnostics.caught("converter start", e)
+                    if (cont.isActive) {
+                        cont.resumeWithException(
+                            IllegalStateException("Conversion failed: ${e.message}")
+                        )
+                    }
+                    thread.quitSafely()
                 }
             }
-        } finally {
-            thread.quitSafely()
         }
         onProgress(100)
         if (!outFile.exists() || outFile.length() == 0L) {

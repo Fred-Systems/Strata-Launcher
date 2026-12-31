@@ -144,6 +144,10 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
             if (field == value) return
             field = value
             applyCornerClip()
+            // The mask redraws from the radius, so a change must repaint
+            // now — invalidateOutline alone left the old corners on
+            // screen until the widget next updated by itself.
+            invalidate()
         }
 
     // A "Fullscreen" card's widget is the whole screen, which has no
@@ -153,6 +157,7 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         set(value) {
             field = value
             applyCornerClip()
+            invalidate()
         }
 
     // How far inside its own bounds a fullscreen widget is drawn, and how
@@ -173,6 +178,7 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
             // own (WidgetController's, from the user's setting) is left
             // alone, so a card that stops being fullscreen keeps it.
             if (was.inUse != value.inUse) applyCornerClip() else invalidateOutline()
+            invalidate()
         }
 
     private val outline = object : ViewOutlineProvider() {
@@ -340,11 +346,22 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
 
     // The radius in effect: the card inset's while it lasts, zero for a
     // square (fullscreen) widget, the chosen radius otherwise — the same
-    // decision the outline makes, so the two never disagree.
-    private fun effectiveCornerPx(): Float = when {
-        cardInset.inUse -> cardInset.radius
-        squareCorners -> 0f
-        else -> cornerRadiusPx
+    // decision the outline makes, so the two never disagree. A short
+    // widget at the full chosen radius turns pill-like (the ends all
+    // curve, none of the sides stay straight), so below the pill end
+    // of the slider the radius is capped at a quarter of the height —
+    // the proportion that reads right on tall widgets too. An explicit
+    // pill pick still gets the full half-height.
+    @Suppress("ReturnCount")
+    private fun effectiveCornerPx(): Float {
+        if (cardInset.inUse) return cardInset.radius
+        if (squareCorners) return 0f
+        val chosen = cornerRadiusPx
+        if (chosen <= 0f || width <= 0 || height <= 0) return chosen
+        val halfMinor = minOf(width, height) / 2f
+        val pillPx = PILL_DP * resources.displayMetrics.density
+        val cap = if (chosen >= pillPx) halfMinor else minOf(halfMinor, height / HEIGHT_RADIUS_DIVISOR)
+        return chosen.coerceAtMost(cap)
     }
 
     @Suppress("CyclomaticComplexMethod")
@@ -381,7 +398,7 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     @Suppress("MagicNumber")
     private fun drawPlate(canvas: Canvas) {
         val spec = plate
-        val radius = cornerRadiusPx.coerceAtMost(minOf(width, height) / 2f)
+        val radius = effectiveCornerPx()
         val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
         plateFill.color = spec.fill
         plateFill.alpha = (Color.alpha(spec.fill) * spec.alpha).toInt().coerceIn(0, 255)
@@ -874,6 +891,12 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         // Above this a widget is drawn straight (a full-screen picture
         // widget's mask bitmap would outweigh the drawing it saves).
         const val MAX_MASK_PX = 2048
+        // The corner slider's pill end, in dp: at or above it a short
+        // widget may round all the way to a pill.
+        const val PILL_DP = 40f
+        // Below pill, a short widget's radius caps at a quarter of its
+        // height (the divisor), so its ends stop ballooning.
+        const val HEIGHT_RADIUS_DIVISOR = 4f
     }
 }
 

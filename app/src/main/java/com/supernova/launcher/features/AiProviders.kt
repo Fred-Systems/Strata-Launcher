@@ -45,6 +45,22 @@ enum class AiProvider(
     }
 }
 
+// Which pricing tier a Gemini model lives on. Google's models API
+// returns no pricing, so this table is curated by hand — refresh it
+// against Google's pricing page (ai.google.dev/pricing) on every
+// release. A model on neither list is UNKNOWN and is never guessed at:
+// free keys are refused (429) on paid-only models, so the picker sorts
+// free first and warns before one is picked.
+enum class ModelTier { FREE, PAID, UNKNOWN }
+
+private val GEMINI_FREE_MODELS = setOf(
+    "gemini-3.5-flash-lite", "gemini-3.6-flash",
+    "gemini-4-hydrogen", "gemini-2.5-flash-lite"
+)
+private val GEMINI_PAID_MODELS = setOf(
+    "gemini-4-carbon", "gemini-4-neon"
+)
+
 data class AiMessage(
     val role: String,
     val text: String,
@@ -86,6 +102,27 @@ object AiClient {
         AiProvider.GEMINI, AiProvider.ANTHROPIC, AiProvider.OPENAI,
         AiProvider.OPENROUTER, AiProvider.PERPLEXITY -> true
         else -> false
+    }
+
+    // The curated tier of a Gemini model id (see ModelTier above).
+    fun geminiTier(model: String): ModelTier = when (model) {
+        in GEMINI_FREE_MODELS -> ModelTier.FREE
+        in GEMINI_PAID_MODELS -> ModelTier.PAID
+        else -> ModelTier.UNKNOWN
+    }
+
+    fun geminiTierLabel(model: String): String = when (geminiTier(model)) {
+        ModelTier.FREE -> "Free tier"
+        ModelTier.PAID -> "Paid only"
+        ModelTier.UNKNOWN -> "Unknown tier"
+    }
+
+    // Picker order for Gemini: free first, unknown middle, paid last
+    // (stable within a tier, so the API's own order survives inside it).
+    fun geminiTierRank(model: String): Int = when (geminiTier(model)) {
+        ModelTier.FREE -> 0
+        ModelTier.UNKNOWN -> 1
+        ModelTier.PAID -> 2
     }
 
     // The model the UI should treat as current when none was picked yet.
@@ -150,7 +187,11 @@ object AiClient {
         // Resume a quota/network interruption on its own: the free provider
         // gets a longer cool-down, the keyed ones a short one, up to a couple
         // of tries. The wait is cancellable, so leaving the screen stops it.
-        autoResume: Boolean = false
+        autoResume: Boolean = false,
+        // False for Strata's own internal calls (memory learning, chat
+        // titles, agent planning, feed posts): they never ground, so a
+        // free-tier Gemini key is never burned on a search it cannot use.
+        allowLiveSearch: Boolean = true
     ): Result<String> {
         suspend fun once(useSearch: Boolean): Result<String> = withContext(Dispatchers.IO) {
             runCatching {
@@ -173,13 +214,25 @@ object AiClient {
                 }
             }
         }
-        var useSearch = FeatureStore.liveWebSearch(context) && supportsNativeSearch(provider)
+        var useSearch = allowLiveSearch && liveSearchActive(context, provider)
         var result = once(useSearch)
-        // A model or key tier that refuses the search parameters answers
-        // HTTP 400: retry once without them, seamlessly — the user never
-        // sees the rejection, and providers without native search (the
-        // RSS lookup's territory) are exactly what this falls back to.
-        if (result.isFailure && useSearch && isSearchRejection(result.exceptionOrNull())) {
+        // Gemini grounding on a free-tier key answers HTTP 429 (the
+        // grounding limit there is 0): remember that for Gemini, say so
+        // once, and retry without grounding — autoResume below then
+        // only ever retries the ungrounded request, never the
+        // identical grounded one that just failed.
+        val geminiRefused = provider == AiProvider.GEMINI &&
+            isHttp429(result.exceptionOrNull())
+        if (result.isFailure && useSearch && geminiRefused) {
+            noteGeminiGroundingRefused(context)
+            useSearch = false
+            result = once(false)
+        } else if (result.isFailure && useSearch && isSearchRejection(result.exceptionOrNull())) {
+            // A model or key tier that refuses the search parameters
+            // answers HTTP 400: retry once without them, seamlessly —
+            // the user never sees the rejection, and providers without
+            // native search (the RSS lookup's territory) are exactly
+            // what this falls back to.
             useSearch = false
             result = once(false)
         }
@@ -202,6 +255,65 @@ object AiClient {
     // (unsupported tool / grounding parameter on this model or tier).
     private fun isSearchRejection(error: Throwable?): Boolean =
         error?.message?.contains("HTTP 400") == true
+
+    private fun isHttp429(error: Throwable?): Boolean =
+        error?.message?.contains("HTTP 429") == true
+
+    // Whether grounding should ride on this call at all: the provider's
+    // own switch (Gemini's starts off — free keys cannot ground), and
+    // for Gemini not already known-refused.
+    private fun liveSearchActive(context: Context, provider: AiProvider): Boolean =
+        supportsNativeSearch(provider) &&
+            FeatureStore.liveWebSearchEnabled(context, provider.name) &&
+            !(provider == AiProvider.GEMINI && FeatureStore.geminiGroundingUnavailable(context))
+
+    // Gemini grounding answered 429: persist that for Gemini (later
+    // calls skip grounding instead of failing first every time) and
+    // tell the user once, plainly, what happened and how to undo it.
+    private fun noteGeminiGroundingRefused(context: Context) {
+        val firstTime = !FeatureStore.geminiGroundingUnavailable(context)
+        FeatureStore.setGeminiGroundingUnavailable(context, true)
+        if (!firstTime) return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(
+                context,
+                "Gemini web grounding needs billing on the API project, so Strata " +
+                    "turned it off for Gemini — news uses the RSS lookup. Paid key? " +
+                    "Turn live search back on in AI settings to re-test.",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    // An engine error as one diagnosable line: its message, plus the
+    // quota fields Google buries in the body (quotaId / limit / reset)
+    // that tell a free-tier refusal from a transient one. The body used
+    // to be truncated blind at 300 characters, quotaId and all.
+    @Suppress("MagicNumber")
+    private fun summarizeHttpError(code: Int, body: String): String {
+        val error = runCatching { JSONObject(body) }.getOrNull()?.optJSONObject("error")
+        val message = error?.optString("message").orEmpty().ifBlank { body.take(300) }
+        var quota = ""
+        val details = error?.optJSONArray("details") ?: JSONArray()
+        for (i in 0 until details.length()) {
+            val violations = details.optJSONObject(i)?.optJSONArray("violations") ?: continue
+            for (j in 0 until violations.length()) {
+                val violation = violations.optJSONObject(j) ?: continue
+                val bits = listOf(
+                    violation.optString("quotaId").takeIf { it.isNotBlank() },
+                    violation.optString("quotaLimit").takeIf { it.isNotBlank() }
+                        ?.let { "limit $it" },
+                    violation.optString("quotaLimitResetTime").ifBlank {
+                        violation.optString("quotaResetTime")
+                    }.takeIf { it.isNotBlank() }?.let { "resets $it" },
+                    violation.optJSONObject("quotaDimensions")?.optString("model")
+                        ?.takeIf { it.isNotBlank() }
+                ).filterNotNull()
+                if (bits.isNotEmpty()) quota = bits.joinToString(", ")
+            }
+        }
+        return if (quota.isBlank()) "HTTP $code: $message" else "HTTP $code: $message [$quota]"
+    }
 
     // The sources a grounded answer came from, appended under it as
     // plain links (title — url), so the chat shows where live facts
@@ -233,11 +345,13 @@ object AiClient {
         model: String,
         system: String,
         messages: List<AiMessage>,
-        onPartial: (String) -> Unit
+        onPartial: (String) -> Unit,
+        // Internal calls (see chat()): never grounded when false.
+        allowLiveSearch: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        val streamed = runCatching {
             val cleanModel = defaultModel(provider, model)
-            val useSearch = FeatureStore.liveWebSearch(context) && supportsNativeSearch(provider)
+            val useSearch = allowLiveSearch && liveSearchActive(context, provider)
             when (provider.style) {
                 AiProvider.Style.POLLINATIONS -> pollinationsStream(cleanModel, system, messages, onPartial)
                 AiProvider.Style.ANTHROPIC -> anthropicStream(
@@ -257,6 +371,14 @@ object AiClient {
                 }
             }
         }
+        // A grounded Gemini stream refused 429: remember it here too, so
+        // the caller's plain-call fallback goes straight ungrounded.
+        val geminiRefused = provider == AiProvider.GEMINI &&
+            isHttp429(streamed.exceptionOrNull())
+        if (streamed.isFailure && allowLiveSearch && geminiRefused) {
+            noteGeminiGroundingRefused(context)
+        }
+        streamed
     }
 
     private fun pollinationsChat(model: String, system: String, messages: List<AiMessage>): String {
@@ -786,7 +908,7 @@ object AiClient {
         val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
         if (conn.responseCode !in 200..299) {
-            throw IllegalStateException("HTTP ${conn.responseCode}: ${text.take(300)}")
+            throw IllegalStateException(summarizeHttpError(conn.responseCode, text))
         }
         return text
     }
@@ -817,7 +939,7 @@ object AiClient {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(json) }
             if (conn.responseCode !in 200..299) {
                 val text = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
-                throw IllegalStateException("HTTP ${conn.responseCode}: ${text.take(300)}")
+                throw IllegalStateException(summarizeHttpError(conn.responseCode, text))
             }
             conn.inputStream.bufferedReader(Charsets.UTF_8).forEachLine(onLine)
         } finally {

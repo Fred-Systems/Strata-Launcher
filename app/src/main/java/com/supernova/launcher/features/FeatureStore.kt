@@ -651,16 +651,51 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun setAiStreamFinalOnly(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("ai_stream_final_only", on).apply()
 
-    // Native live web search, on by default: providers that support it
+    // Native live web search, per provider: providers that support it
     // (Gemini, Claude, OpenAI, OpenRouter, Perplexity) ground live answers
     // in current web results, with their sources shown under the reply.
     // Providers without it keep Strata's own live lookup (the RSS news
     // digest and price fetches), and a provider that rejects the search
-    // parameters is retried cleanly without them.
+    // parameters is retried cleanly without them. Gemini starts OFF:
+    // free-tier keys cannot use Google Search grounding at all (limit
+    // 0 — every grounded call is refused), so it is opt-in there.
+    fun liveWebSearchEnabled(context: Context, providerName: String): Boolean {
+        val stored = prefs(context)
+        val key = "ai_live_search_$providerName"
+        return when {
+            stored.contains(key) -> stored.getBoolean(key, true)
+            providerName == "GEMINI" -> false
+            else -> stored.getBoolean("ai_live_search", true)
+        }
+    }
+    fun setLiveWebSearch(context: Context, providerName: String, on: Boolean) {
+        val edit = prefs(context).edit().putBoolean("ai_live_search_$providerName", on)
+        // Turning Gemini's switch back on re-tests grounding: clear the
+        // remembered refusal so the next grounded call tries for real.
+        if (providerName == "GEMINI" && on) edit.remove("ai_gemini_grounding_off")
+        edit.apply()
+    }
+    // The current provider's switch (the settings checkbox and the
+    // chat menu toggle act on whichever provider is in use).
     fun liveWebSearch(context: Context): Boolean =
-        prefs(context).getBoolean("ai_live_search", true)
+        liveWebSearchEnabled(context, providerId(context))
     fun setLiveWebSearch(context: Context, on: Boolean) =
-        prefs(context).edit().putBoolean("ai_live_search", on).apply()
+        setLiveWebSearch(context, providerId(context), on)
+
+    // Gemini grounding refused (a free-tier key answering 429): remembered
+    // so later calls skip grounding instead of failing first every time.
+    fun geminiGroundingUnavailable(context: Context): Boolean =
+        prefs(context).getBoolean("ai_gemini_grounding_off", false)
+    fun setGeminiGroundingUnavailable(context: Context, off: Boolean) =
+        prefs(context).edit().putBoolean("ai_gemini_grounding_off", off).apply()
+
+    // When the background feed post last failed to be written: the
+    // launcher retries generation at most once an hour after a failure
+    // instead of on every resume forever (no post saved, no cooldown).
+    fun feedLastFailureAt(context: Context): Long =
+        prefs(context).getLong("feed_last_failure_at", 0L)
+    fun setFeedLastFailureAt(context: Context, atMs: Long) =
+        prefs(context).edit().putLong("feed_last_failure_at", atMs).apply()
 
     // The screen orientation the orientation widget last chose for the
     // launcher itself (an ActivityInfo.SCREEN_ORIENTATION_* value), applied
