@@ -147,6 +147,80 @@ class MediaSystemTest {
         assertEquals(null to null, com.supernova.launcher.features.LauncherOps.parseGrid("add a widget"))
     }
 
+    // -- Broadened routing: bare play / app asks and pictures ----------
+
+    @Test
+    fun `a bare play ask is a media ask`() {
+        assertTrue(MediaSearch.looksMedia("play Frank Sinatra New York New York"))
+        assertTrue(MediaSearch.looksMedia("play New York New York by Frank Sinatra"))
+        assertTrue(MediaSearch.looksMedia("put on some jazz"))
+        assertFalse(MediaSearch.looksMedia("play chess with me"))
+        assertFalse(MediaSearch.looksMedia("let's play a game of poker"))
+    }
+
+    @Test
+    fun `a download an app ask is a media ask`() {
+        assertTrue(MediaSearch.looksMedia("get me a chess app"))
+        assertTrue(MediaSearch.looksMedia("download the lichess app"))
+        assertTrue(MediaSearch.looksMedia("find an open source podcast app"))
+    }
+
+    @Test
+    fun `picture asks parse query and count`() {
+        assertEquals("Eiffel Tower" to 1, MediaSearch.pictureAsk("show me a picture of the Eiffel Tower"))
+        assertEquals("cats" to 3, MediaSearch.pictureAsk("photos of cats"))
+        assertEquals("mountains at sunset" to 5, MediaSearch.pictureAsk("show me 5 photos of mountains at sunset"))
+        assertEquals("platypus" to 1, MediaSearch.pictureAsk("what does a platypus look like"))
+        assertEquals("dogs" to 6, MediaSearch.pictureAsk("show me six pictures of dogs"))
+        assertEquals(null, MediaSearch.pictureAsk("tell me about cats"))
+    }
+
+    // -- Fake cards in model replies ------------------------------------------------
+
+    @Test
+    fun `fake app and media markers are recognised`() {
+        val appReply = "Here are the top options:\n" +
+            "```\nAPP_CARD_JSON: {\"packageName\": \"org.lichess.mobileapp\", \"source\": \"github\"}\n```\n" +
+            "```\nAPP_CARD_JSON: {\"packageName\": \"com.chess\", \"source\": \"fdroid\"}\n```"
+        assertTrue(MediaSearch.hasFakeReplyMarkers(appReply))
+        assertEquals(listOf("lichess", "chess"), MediaSearch.fakeAppQueries(appReply))
+        val songReply = "{\"type\": \"media\", \"query\": \"New York New York Frank Sinatra\"}"
+        assertTrue(MediaSearch.hasFakeReplyMarkers(songReply))
+        assertEquals(
+            listOf("New York New York Frank Sinatra"),
+            MediaSearch.fakeMediaQueries(songReply)
+        )
+        assertFalse(
+            MediaSearch.hasFakeReplyMarkers(
+                "Playing it.\nMEDIA_CARD_JSON: {\"type\":\"media_card\",\"mediaType\":\"audio\",\"title\":\"X\"}"
+            )
+        )
+        assertFalse(MediaSearch.hasFakeReplyMarkers("A perfectly ordinary reply."))
+    }
+
+    @Test
+    fun `fake markers strip cleanly and real cards survive`() {
+        val appReply = "Options:\n```json\n" +
+            "APP_CARD_JSON: {\"packageName\": \"org.lichess.mobileapp\"}\n```\n" +
+            "MEDIA_CARD_JSON: {\"type\":\"media_card\",\"mediaType\":\"apk\",\"title\":\"Lichess\"}"
+        val stripped = MediaSearch.stripFakeReplyMarkers(appReply)
+        assertFalse("APP_CARD_JSON" in stripped)
+        assertFalse("```" in stripped)
+        assertTrue("MEDIA_CARD_JSON" in stripped)
+        assertEquals("lichess", MediaSearch.appQueryFromFakePackage("org.lichess.mobileapp"))
+        assertEquals("chess", MediaSearch.appQueryFromFakePackage("com.chess"))
+    }
+
+    @Test
+    fun `image heads are recognised`() {
+        assertTrue(MediaFetchers.isImageHead(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())))
+        assertTrue(MediaFetchers.isImageHead(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)))
+        assertTrue(MediaFetchers.isImageHead("RIFFxxxxWEBP".toByteArray(Charsets.US_ASCII)))
+        assertTrue(MediaFetchers.isImageHead("GIF89a".toByteArray(Charsets.US_ASCII)))
+        assertFalse(MediaFetchers.isImageHead("<html>404".toByteArray(Charsets.US_ASCII)))
+        assertFalse(MediaFetchers.isImageHead(byteArrayOf(1, 2)))
+    }
+
     @Test
     fun `ordinary chat is left alone`() {
         assertFalse(MediaSearch.looksMedia("tell me a joke"))

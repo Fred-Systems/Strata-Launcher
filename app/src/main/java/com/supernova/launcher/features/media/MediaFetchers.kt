@@ -1311,6 +1311,422 @@ object MediaFetchers {
         return null
     }
 
+    // -- Pictures (the unified image search's providers) ---------------------
+    // Every candidate is merged by UnifiedImages, ranked, probed for real
+    // image bytes, and only then shown. Each provider is key-free except
+    // Brave (skipped silently without a saved key).
+
+    // Wikipedia: the exact-title page's lead image first (the photo of
+    // the person/place itself), then search hits with page images.
+    fun wikipediaImageCandidates(query: String): List<ImageCandidate> {
+        val out = mutableListOf<ImageCandidate>()
+        val exact = json(
+            httpGet(
+                "https://en.wikipedia.org/w/api.php?action=query&format=json" +
+                    "&titles=" + enc(query) +
+                    "&prop=pageimages|info&inprop=url&piprop=original|thumbnail&pithumbsize=800"
+            )
+        )?.optJSONObject("query")?.optJSONObject("pages")
+        exact?.let { pages ->
+            val keys = pages.keys()
+            while (keys.hasNext() && out.size < 2) {
+                val page = pages.optJSONObject(keys.next()) ?: continue
+                val thumb = page.optJSONObject("thumbnail")?.optString("source").orEmpty()
+                val original = page.optJSONObject("original")?.optString("source").orEmpty()
+                val url = thumb.ifBlank { original }
+                if (url.isBlank()) continue
+                out += ImageCandidate(
+                    url = url,
+                    thumbnailUrl = thumb.ifBlank { url },
+                    title = page.optString("title").ifBlank { query },
+                    source = "Wikipedia",
+                    credit = "Wikipedia",
+                    pageUrl = page.optString("fullurl")
+                )
+            }
+        }
+        val searched = json(
+            httpGet(
+                "https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search" +
+                    "&gsrsearch=" + enc(query) + "&gsrlimit=6" +
+                    "&prop=pageimages|info&inprop=url&piprop=thumbnail|original&pithumbsize=800"
+            )
+        )?.optJSONObject("query")?.optJSONObject("pages") ?: return out
+        val keys = searched.keys()
+        while (keys.hasNext() && out.size < 8) {
+            val page = searched.optJSONObject(keys.next()) ?: continue
+            val thumb = page.optJSONObject("thumbnail")?.optString("source").orEmpty()
+            val original = page.optJSONObject("original")?.optString("source").orEmpty()
+            val url = thumb.ifBlank { original }
+            if (url.isBlank()) continue
+            out += ImageCandidate(
+                url = url,
+                thumbnailUrl = thumb.ifBlank { url },
+                title = page.optString("title").ifBlank { query },
+                source = "Wikipedia",
+                credit = "Wikipedia",
+                pageUrl = page.optString("fullurl")
+            )
+        }
+        return out
+    }
+
+    // Wikimedia Commons: file search with sizes, mime and license/about
+    // metadata. JPEG/PNG/WebP only (SVG posters render poorly offline).
+    fun commonsImageCandidates(query: String): List<ImageCandidate> {
+        val text = httpGet(
+            "https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search" +
+                "&gsrsearch=" + enc(query) + "&gsrnamespace=6&gsrlimit=10" +
+                "&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=800"
+        ) ?: return emptyList()
+        val pages = json(text)?.optJSONObject("query")?.optJSONObject("pages")
+            ?: return emptyList()
+        val out = mutableListOf<ImageCandidate>()
+        val keys = pages.keys()
+        while (keys.hasNext() && out.size < 10) {
+            val page = pages.optJSONObject(keys.next()) ?: continue
+            val info = page.optJSONArray("imageinfo")?.optJSONObject(0) ?: continue
+            val mime = info.optString("mime")
+            if (mime != "image/jpeg" && mime != "image/png" && mime != "image/webp") continue
+            val direct = info.optString("url")
+            val thumb = info.optString("thumburl")
+            val url = if (thumb.startsWith("http")) thumb else direct
+            if (!url.startsWith("http")) continue
+            val meta = info.optJSONObject("extmetadata")
+            val license = meta?.optJSONObject("LicenseShortName")?.optString("value").orEmpty()
+            val artist = meta?.optJSONObject("Artist")?.optString("value").orEmpty()
+                .replace(Regex("<[^>]+>"), "").trim()
+            out += ImageCandidate(
+                url = url,
+                thumbnailUrl = thumb.ifBlank { url },
+                title = page.optString("title").removePrefix("File:")
+                    .substringBeforeLast('.').replace('_', ' '),
+                source = "Wikimedia Commons",
+                credit = artist.ifBlank { "Wikimedia Commons" },
+                license = license,
+                width = info.optInt("width"),
+                height = info.optInt("height"),
+                pageUrl = info.optString("descriptionurl")
+            )
+        }
+        return out
+    }
+
+    // Openverse: anonymous search is only ~10/day per IP. A 429 comes
+    // back as a plain miss here (httpGet null) — never retried in a loop;
+    // UnifiedImages' per-query cache keeps repeat asks off the quota.
+    fun openverseImageCandidates(query: String): List<ImageCandidate> {
+        val text = httpGet(
+            "https://api.openverse.org/v1/images/?q=" + enc(query) +
+                "&page_size=20&mature=false"
+        ) ?: return emptyList()
+        val results = json(text)?.optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<ImageCandidate>()
+        for (i in 0 until minOf(results.length(), 10)) {
+            val item = results.optJSONObject(i) ?: continue
+            val url = item.optString("url")
+            if (!url.startsWith("http")) continue
+            val license = item.optString("license") +
+                item.optString("license_version").let { if (it.isBlank()) "" else " $it" }
+            out += ImageCandidate(
+                url = url,
+                thumbnailUrl = item.optString("thumbnail").ifBlank { url },
+                title = item.optString("title").ifBlank { query },
+                source = "Openverse",
+                credit = item.optString("creator").ifBlank { "Openverse" },
+                license = license.trim(),
+                width = item.optInt("width"),
+                height = item.optInt("height"),
+                pageUrl = item.optString("foreign_landing_url")
+            )
+        }
+        return out
+    }
+
+    // Library of Congress photos: the JSON search, best-effort behind the
+    // browser agent like the video side.
+    fun locImageCandidates(query: String): List<ImageCandidate> {
+        val text = httpGet(
+            "https://www.loc.gov/photos/?q=" + enc(query) + "&fo=json&c=12",
+            browser = true
+        ) ?: return emptyList()
+        val results = json(text)?.optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<ImageCandidate>()
+        for (i in 0 until results.length()) {
+            if (out.size >= 6) break
+            val item = results.optJSONObject(i) ?: continue
+            val url = locImageUrl(item) ?: continue
+            out += ImageCandidate(
+                url = url,
+                thumbnailUrl = url,
+                title = item.optString("title").ifBlank { query },
+                source = "Library of Congress",
+                credit = "Library of Congress",
+                pageUrl = item.optString("id").ifBlank { item.optString("url") }
+            )
+        }
+        return out
+    }
+
+    private fun locImageUrl(item: JSONObject): String? {
+        val tiles = item.optJSONArray("image_url")
+        if (tiles != null && tiles.length() > 0) {
+            // Smallest tile first, largest last (#h=<px>): take the
+            // biggest real picture, not the 150px thumbnail.
+            val sized = (0 until tiles.length())
+                .map { tiles.optString(it) }
+                .filter { it.startsWith("http") }
+                .maxByOrNull { Regex("#h=(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0 }
+            if (sized != null) return sized
+        }
+        val imageUrl = item.optString("image_url").ifBlank { null }
+        if (!imageUrl.isNullOrBlank() && imageUrl.startsWith("http")) return imageUrl
+        val urls = item.optJSONArray("urls") ?: return null
+        for (j in 0 until urls.length()) {
+            val candidate = urls.optString(j)
+            val lower = candidate.substringBefore('?').lowercase()
+            if (candidate.startsWith("http") &&
+                (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                    lower.endsWith(".webp"))
+            ) return candidate
+        }
+        return null
+    }
+
+    // NASA's image library (the video side's sibling): search, then the
+    // item's file list, preferring a phone-sized jpg over the master.
+    fun nasaImageCandidates(query: String): List<ImageCandidate> {
+        val text = httpGet(
+            "https://images-api.nasa.gov/search?q=" + enc(query) +
+                "&media_type=image&page_size=6",
+            browser = true
+        ) ?: return emptyList()
+        val items = json(text)?.optJSONObject("collection")?.optJSONArray("items")
+            ?: return emptyList()
+        val out = mutableListOf<ImageCandidate>()
+        for (i in 0 until minOf(items.length(), 4)) {
+            val item = items.optJSONObject(i) ?: continue
+            val album = item.optString("href").takeIf { it.startsWith("http") } ?: continue
+            val meta = item.optJSONArray("data")?.optJSONObject(0)
+            val title = meta?.optString("title").orEmpty().ifBlank { query }
+            val nasaId = meta?.optString("nasa_id").orEmpty()
+            var thumb = ""
+            val links = item.optJSONArray("links")
+            for (j in 0 until (links?.length() ?: 0)) {
+                val href = links?.optJSONObject(j)?.optString("href").orEmpty()
+                if (href.contains("~medium.jpg")) thumb = href
+                if (thumb.isBlank() && href.endsWith(".jpg")) thumb = href
+            }
+            val filesText = httpGet(album, browser = true) ?: continue
+            val files = runCatching { JSONArray(filesText) }.getOrNull() ?: continue
+            val jpg = pickNasaImage(files) ?: thumb.takeIf { it.isNotBlank() } ?: continue
+            out += ImageCandidate(
+                url = jpg,
+                thumbnailUrl = thumb.ifBlank { jpg },
+                title = title,
+                source = "NASA",
+                credit = "NASA",
+                pageUrl = if (nasaId.isBlank()) "" else "https://images.nasa.gov/details/$nasaId"
+            )
+        }
+        return out
+    }
+
+    private fun pickNasaImage(files: JSONArray): String? {
+        val jpgs = (0 until files.length()).mapNotNull { i ->
+            files.optString(i).takeIf {
+                val lower = it.substringBefore('?').lowercase()
+                lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+            }
+        }
+        if (jpgs.isEmpty()) return null
+        fun rankOf(url: String): Int {
+            val lower = url.lowercase()
+            var score = 0
+            if ("~medium" in lower) score += 40
+            if ("~large" in lower) score += 30
+            if ("~small" in lower) score -= 10
+            if ("~orig" in lower) score -= 50
+            if ("thumb" in lower) score -= 20
+            if ("caption" in lower || "subtitle" in lower) score -= 100
+            return score
+        }
+        return jpgs.maxByOrNull { rankOf(it) }
+    }
+
+    // Internet Archive images: search page, then the item's own jpg
+    // (smallest master that is still a real picture, not a thumbnail).
+    fun archiveImageCandidates(query: String): List<ImageCandidate> {
+        val text = httpGet(
+            "https://archive.org/advancedsearch.php?q=" + enc(query) +
+                "+AND+mediatype:image&fl%5B%5D=identifier&fl%5B%5D=title" +
+                "&rows=8&page=1&output=json"
+        ) ?: return emptyList()
+        val docs = json(text)?.optJSONObject("response")?.optJSONArray("docs")
+            ?: return emptyList()
+        val out = mutableListOf<ImageCandidate>()
+        for (i in 0 until docs.length()) {
+            if (out.size >= 4) break
+            val doc = docs.optJSONObject(i) ?: continue
+            val id = doc.optString("identifier")
+            if (id.isBlank()) continue
+            val title = doc.optString("title").ifBlank { query }
+            val metaText = httpGet("https://archive.org/metadata/" + enc(id)) ?: continue
+            val files = json(metaText)?.optJSONArray("files") ?: continue
+            val file = pickArchiveImage(files) ?: continue
+            val name = file.optString("name")
+            if (name.isBlank()) continue
+            out += ImageCandidate(
+                url = "https://archive.org/download/$id/" + name.replace(" ", "%20"),
+                thumbnailUrl = "https://archive.org/download/$id/" + name.replace(" ", "%20"),
+                title = title,
+                source = "Internet Archive",
+                credit = "Internet Archive",
+                pageUrl = "https://archive.org/details/$id"
+            )
+        }
+        return out
+    }
+
+    private fun pickArchiveImage(files: JSONArray): JSONObject? {
+        var best: JSONObject? = null
+        var bestScore = Int.MIN_VALUE
+        for (i in 0 until files.length()) {
+            val file = files.optJSONObject(i) ?: continue
+            val name = file.optString("name").lowercase()
+            val isImage = name.endsWith(".jpg") || name.endsWith(".jpeg") ||
+                name.endsWith(".png") || name.endsWith(".webp")
+            if (!isImage) continue
+            if ("thumb" in name || name.contains("__")) continue
+            val size = file.optString("size").toLongOrNull() ?: 0L
+            // Prefer a real photo (hundreds of KB) over both thumbnails
+            // and multi-megabyte originals a phone would crawl on.
+            val score = when {
+                size in 100_000..8_000_000 -> 50
+                size in 20_000..100_000 -> 30
+                size > 8_000_000 -> 10
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = file
+            }
+        }
+        return best
+    }
+
+    // Brave Image Search: only with the user's own saved key (AI
+    // settings); no key means this provider is skipped silently. The
+    // API wants the key in X-Subscription-Token, not Authorization.
+    fun braveImageCandidates(query: String, apiKey: String): List<ImageCandidate> {
+        if (apiKey.isBlank()) return emptyList()
+        val text = httpGetHeader(
+            "https://api.search.brave.com/res/v1/images/search?q=" + enc(query) + "&count=10",
+            "X-Subscription-Token", apiKey
+        ) ?: return emptyList()
+        val results = json(text)?.optJSONObject("web")?.optJSONArray("results")
+            ?: return emptyList()
+        val out = mutableListOf<ImageCandidate>()
+        for (i in 0 until minOf(results.length(), 8)) {
+            val item = results.optJSONObject(i) ?: continue
+            val thumb = item.optJSONObject("thumbnail")
+            val direct = item.optJSONObject("properties")?.optString("url").orEmpty()
+                .ifBlank { item.optString("url") }
+                .ifBlank { thumb?.optString("original").orEmpty() }
+            if (!direct.startsWith("http")) continue
+            val thumbUrl = thumb?.optString("src").orEmpty().ifBlank { direct }
+            val pageUrl = item.optString("url").takeIf { it != direct }.orEmpty()
+            out += ImageCandidate(
+                url = direct,
+                thumbnailUrl = thumbUrl,
+                title = item.optString("title").ifBlank { query },
+                source = "Brave",
+                credit = item.optString("source").ifBlank { "Brave Image Search" },
+                pageUrl = pageUrl
+            )
+        }
+        return out
+    }
+
+    // GET with one extra header (Brave's token header); null on failure.
+    private fun httpGetHeader(url: String, header: String, value: String): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty(header, value)
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !in 200..299) null
+            else connection.inputStream.bufferedReader().use { it.readText() }
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("brave image search", e)
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    // Does this URL serve real image bytes? One ranged read: JPEG, PNG,
+    // WebP or GIF signatures (or an image/* type with sane size) count;
+    // an HTML error page or a few-hundred-byte stub does not. Candidates
+    // are probed in ranked order and the first real images win, so a
+    // dead link is never shown.
+    fun probeImage(url: String): Boolean {
+        if (!url.startsWith("http")) return false
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Range", "bytes=0-2047")
+            }
+            if (connection.responseCode !in 200..299) return false
+            val type = connection.contentType?.lowercase().orEmpty()
+            if (type.contains("text/html") || type.contains("application/json") ||
+                type.contains("text/xml") || type.contains("application/xml")
+            ) return false
+            if (connection.responseCode == 200 &&
+                connection.contentLengthLong in 1..8192
+            ) return false
+            val buffer = ByteArray(2048)
+            val read = connection.inputStream.use { it.read(buffer) }
+            if (read < 4) return false
+            val head = buffer.copyOf(read)
+            isImageHead(head) || type.startsWith("image/")
+        } catch (e: java.io.IOException) {
+            com.supernova.launcher.Diagnostics.caught("image probe", e)
+            false
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    internal fun isImageHead(head: ByteArray): Boolean {
+        fun byteAt(i: Int) = head.getOrNull(i)?.toInt()?.and(0xFF) ?: 0
+        return when {
+            // JPEG: FF D8 FF
+            byteAt(0) == 0xFF && byteAt(1) == 0xD8 && byteAt(2) == 0xFF -> true
+            // PNG: 89 50 4E 47
+            byteAt(0) == 0x89 && byteAt(1) == 0x50 && byteAt(2) == 0x4E && byteAt(3) == 0x47 ->
+                true
+            // WEBP: "RIFF" .... "WEBP"
+            byteAt(0) == 0x52 && byteAt(1) == 0x49 && byteAt(2) == 0x46 && byteAt(3) == 0x46 &&
+                byteAt(8) == 0x57 && byteAt(9) == 0x45 && byteAt(10) == 0x42 && byteAt(11) == 0x50 ->
+                true
+            // GIF: "GIF8"
+            byteAt(0) == 0x47 && byteAt(1) == 0x49 && byteAt(2) == 0x46 && byteAt(3) == 0x38 -> true
+            else -> false
+        }
+    }
+
     // -- Wallpapers (Wikimedia Commons, NASA APOD) --------------------------------
 
     data class WallpaperHit(

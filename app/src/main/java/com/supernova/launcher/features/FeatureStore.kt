@@ -1443,7 +1443,12 @@ If you change this file, tell the user. It's your soul, and they should know."""
         val imageUrl: String = "",
         // The user's verdict on the post: 1 liked, -1 disliked, 0 no vote.
         // The AI reads it back to write more of what the user likes.
-        val vote: Int = 0
+        val vote: Int = 0,
+        // Short search terms for a real fetched photo of the post's
+        // subject (the IMAGE_QUERY line), and that photo's source /
+        // license credit, shown under the picture in the feed.
+        val imageQuery: String = "",
+        val imageSource: String = ""
     )
 
     fun posts(context: Context): List<AiPost> {
@@ -1455,7 +1460,7 @@ If you change this file, tell the user. It's your soul, and they should know."""
                 AiPost(
                     o.optString("title"), o.optString("body"), o.optString("image"),
                     o.optLong("ts"), o.optString("imageFile"), o.optString("imageUrl"),
-                    o.optInt("vote")
+                    o.optInt("vote"), o.optString("imageQuery"), o.optString("imageSource")
                 )
             }
         }.getOrDefault(emptyList())
@@ -1468,6 +1473,8 @@ If you change this file, tell the user. It's your soul, and they should know."""
             arr.put(
                 JSONObject().put("title", p.title).put("body", p.body).put("image", p.imagePrompt)
                     .put("ts", p.ts).put("imageFile", p.imageFile).put("imageUrl", p.imageUrl)
+                    .put("imageQuery", p.imageQuery)
+                    .put("imageSource", p.imageSource)
                     .put("vote", p.vote)
             )
         }
@@ -1504,6 +1511,8 @@ If you change this file, tell the user. It's your soul, and they should know."""
             arr.put(
                 JSONObject().put("title", p.title).put("body", p.body).put("image", p.imagePrompt)
                     .put("ts", p.ts).put("imageFile", p.imageFile).put("imageUrl", p.imageUrl)
+                    .put("imageQuery", p.imageQuery)
+                    .put("imageSource", p.imageSource)
                     .put("vote", p.vote)
             )
         }
@@ -1541,65 +1550,97 @@ If you change this file, tell the user. It's your soul, and they should know."""
     fun postImagesDir(context: Context): java.io.File =
         java.io.File(context.filesDir, "ai_post_images").apply { mkdirs() }
 
-    // Gives a post its picture: the internet image the AI embedded when it
-    // gave a direct URL (downloaded and kept with the post), else a picture
-    // generated from the post's IMAGE line. Call off the main thread.
+    // Gives a post its picture. The normal path now: a real photo found
+    // by the unified image search for the post's IMAGE_QUERY (landscape
+    // preferred, probe-verified, stored downscaled with its source and
+    // license credit). Older posts that carry an IMAGE_URL still use
+    // that URL. Only when neither yields a picture is one generated
+    // from the post's IMAGE line. Call off the main thread.
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
     suspend fun attachPostImage(context: Context, post: AiPost): Boolean {
         val dir = postImagesDir(context)
         val file = java.io.File(dir, "post_${post.ts}.img")
+
+        fun saveScaled(bytes: ByteArray, source: String): Boolean {
+            // Stored downscaled: the raw download can be a 45-megapixel
+            // photo whose decoded form crashes the feed's canvas.
+            val scaled = NovaMedia.decodeSampledBytes(bytes, 1280)
+            return runCatching {
+                if (scaled != null) {
+                    val out = java.io.ByteArrayOutputStream()
+                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+                    scaled.recycle()
+                    file.writeBytes(out.toByteArray())
+                } else {
+                    file.writeBytes(bytes)
+                }
+                setPostImage(context, post.ts, file.absolutePath, source)
+                true
+            }.getOrDefault(false)
+        }
+
+        val query = post.imageQuery.trim()
+            .ifBlank { if (post.imageUrl.isBlank()) post.imagePrompt.trim() else "" }
+        if (query.isNotBlank()) {
+            val hits = com.supernova.launcher.features.media.UnifiedImages
+                .searchVerifiedImages(
+                    context, query, apiKey(context, "brave"),
+                    preferLandscape = true, count = 3
+                )
+            for (hit in hits) {
+                val bytes = downloadImageBytes(hit.url) ?: continue
+                val credit = listOfNotNull(
+                    hit.source.ifBlank { null },
+                    hit.license.ifBlank { null }?.let { "License: $it" },
+                    hit.credit.ifBlank { null }
+                ).joinToString(" · ")
+                if (saveScaled(bytes, credit)) return true
+            }
+        }
         val url = post.imageUrl.trim()
         if (url.startsWith("http://") || url.startsWith("https://")) {
-            val bytes = runCatching {
-                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 15_000; conn.readTimeout = 25_000
-                conn.setRequestProperty("User-Agent", "Strata-Launcher")
-                try {
-                    conn.inputStream.use { it.readBytes() }
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrNull()
-            if (bytes != null && bytes.isNotEmpty() && bytes.size <= 10_000_000) {
-                // Stored downscaled: the raw download can be a 45-megapixel
-                // photo whose decoded form crashes the feed's canvas.
-                val scaled = NovaMedia.decodeSampledBytes(bytes, 1280)
-                if (scaled != null) {
-                    return runCatching {
-                        val out = java.io.ByteArrayOutputStream()
-                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
-                        scaled.recycle()
-                        file.writeBytes(out.toByteArray())
-                        setPostImage(context, post.ts, file.absolutePath)
-                        true
-                    }.getOrDefault(false)
-                }
-            }
+            val bytes = downloadImageBytes(url)
+            if (bytes != null && saveScaled(bytes, "")) return true
         }
         val generated = AiClient.generateImageBytes(context, post.imagePrompt).getOrNull()
             ?: return false
-        val scaledGenerated = NovaMedia.decodeSampledBytes(generated, 1280)
-        return runCatching {
-            if (scaledGenerated != null) {
-                val out = java.io.ByteArrayOutputStream()
-                scaledGenerated.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
-                scaledGenerated.recycle()
-                file.writeBytes(out.toByteArray())
-            } else {
-                file.writeBytes(generated)
-            }
-            setPostImage(context, post.ts, file.absolutePath)
-            true
-        }.getOrDefault(false)
+        return saveScaled(generated, "")
     }
 
-    // Attaches a generated picture to the post stamped `ts`.
-    fun setPostImage(context: Context, ts: Long, path: String) {
-        val all = posts(context).map { if (it.ts == ts) it.copy(imageFile = path) else it }
+    // One image download for a post picture (capped; null on any failure
+    // or when the response is not a real image at all — the sampled
+    // decode in saveScaled is the final word on that).
+    @Suppress("MagicNumber")
+    private fun downloadImageBytes(url: String): ByteArray? =
+        runCatching {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 15_000; conn.readTimeout = 25_000
+            conn.setRequestProperty("User-Agent", "Strata-Launcher")
+            try {
+                val bytes = conn.inputStream.use { it.readBytes() }
+                bytes.takeIf { it.isNotEmpty() && it.size <= 12_000_000 }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+
+    // Attaches the picture (and its source credit) to the post stamped `ts`.
+    fun setPostImage(context: Context, ts: Long, path: String, source: String = "") {
+        val all = posts(context).map {
+            if (it.ts == ts) {
+                it.copy(imageFile = path, imageSource = source.ifBlank { it.imageSource })
+            } else {
+                it
+            }
+        }
         val arr = JSONArray()
         all.forEach { p ->
             arr.put(
                 JSONObject().put("title", p.title).put("body", p.body).put("image", p.imagePrompt)
                     .put("ts", p.ts).put("imageFile", p.imageFile).put("imageUrl", p.imageUrl)
+                    .put("imageQuery", p.imageQuery)
+                    .put("imageSource", p.imageSource)
+                    .put("vote", p.vote)
             )
         }
         prefs(context).edit().putString("ai_posts", arr.toString()).apply()

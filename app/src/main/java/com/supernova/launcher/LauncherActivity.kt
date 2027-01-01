@@ -1876,10 +1876,11 @@ class LauncherActivity :
                         append("Reply in exactly this format:\n")
                         append("TITLE: <one line title>\n")
                         append("BODY: <the post>\n")
-                        append("IMAGE_URL: <a direct URL of an image from the internet that fits the post, ")
-                        append("or blank if you do not know one>\n")
-                        append("IMAGE: <one line describing an image that fits the post>")
-                        append("\nThe BODY is shown as plain text: never put the image URL, a markdown ")
+                        append("IMAGE_QUERY: <short search terms naming the specific person, place, ")
+                        append("event or thing the post is about, e.g. \"Frank Sinatra performing live\">\n")
+                        append("IMAGE: <one line describing an image that fits the post, ")
+                        append("used only if no real photo is found>")
+                        append("\nThe BODY is shown as plain text: never put a link, a markdown ")
                         append("image, or a source/link line in it — the picture is attached separately, ")
                         append("so the post must not end with a URL.")
                     }
@@ -1901,8 +1902,12 @@ class LauncherActivity :
                             Regex("!\\[[^\\]]*]\\((https?://[^)\\s]+)\\)").find(body)
                                 ?.groupValues?.getOrNull(1).orEmpty()
                         }
+                    val imageQuery = raw.lineSequence()
+                        .firstOrNull { it.startsWith("IMAGE_QUERY:") }
+                        ?.removePrefix("IMAGE_QUERY:")?.trim().orEmpty()
                     val post = com.supernova.launcher.features.FeatureStore.AiPost(
-                        title, body, imageLine.ifBlank { title }, imageUrl = imageUrl
+                        title, body, imageLine.ifBlank { title }, imageUrl = imageUrl,
+                        imageQuery = imageQuery
                     )
                     com.supernova.launcher.features.FeatureStore.addPost(this@LauncherActivity, post)
                     com.supernova.launcher.features.FeatureStore
@@ -4154,7 +4159,14 @@ class LauncherActivity :
         return prefs.drawerRememberPosition
     }
 
-    private fun launchApp(app: LaunchableApp, anchor: View? = null) {
+    // allowLocked (the swipe-action path): setting a swipe up on a
+    // restricted app already took the restricted code in the picker
+    // search, so that swipe opens the app regularly instead of being
+    // refused as locked by admin. Everywhere else the lock stands.
+    @Suppress("ReturnCount")
+    private fun launchApp(
+        app: LaunchableApp, anchor: View? = null, allowLocked: Boolean = false
+    ) {
         // The Settings lock: opening the system Settings app while it is
         // locked opens the built-in Phone settings as the disguise (its
         // search bar takes the Safe or restricted code to open the real
@@ -4172,7 +4184,7 @@ class LauncherActivity :
         // code first when locked apps stay visible), and neither do apps
         // past their limits (focus schedule, daily/weekly allowance, bedtime).
         val appKey = viewModel.hiddenKey(app)
-        if (com.supernova.launcher.features.FeatureStore.isAppLocked(this, appKey)) {
+        if (!allowLocked && com.supernova.launcher.features.FeatureStore.isAppLocked(this, appKey)) {
             if (viewModel.state.value.prefs.lockedAppsVisible) {
                 promptAdminCodeThen { launchAppNow(app, anchor) }
             } else {
@@ -7288,7 +7300,7 @@ class LauncherActivity :
         }
         val component = ComponentName.unflattenFromString(target) ?: return
         val app = LaunchableApp(component.packageName, component.className, label.orEmpty(), serial)
-        launchApp(app)
+        launchApp(app, allowLocked = true)
     }
 
     override fun onCanvasTap(page: Int, cellX: Int, cellY: Int, workspaceX: Float, workspaceY: Float) {

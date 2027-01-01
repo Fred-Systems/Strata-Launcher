@@ -338,6 +338,7 @@ class FeedAdapter(
     private inner class AiPostsHolder(private val binding: ItemFeedAipostsBinding) :
         RecyclerView.ViewHolder(binding.root) {
 
+        @Suppress("MagicNumber", "LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
         fun bind(posts: List<com.supernova.launcher.features.FeatureStore.AiPost>) {
             tintCard(binding.root)
             val context = binding.root.context
@@ -365,6 +366,14 @@ class FeedAdapter(
                         column.addView(imageView)
                         loadPostImage(file.absolutePath, imageView)
                     }
+                }
+                if (post.imageSource.isNotBlank()) {
+                    column.addView(TextView(context).apply {
+                        text = post.imageSource
+                        textSize = 11f
+                        setTextColor(textColor)
+                        setPadding(0, dp(2), 0, 0)
+                    })
                 }
                 column.addView(TextView(context).apply {
                     text = post.title

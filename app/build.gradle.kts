@@ -44,8 +44,8 @@ android {
         applicationId = "com.fredsystems.strata"
         minSdk = 28
         targetSdk = 36
-        versionCode = 87
-        versionName = "v0.4.51"
+        versionCode = 88
+        versionName = "v0.4.52"
         buildConfigField("String", "EUROPEANA_API_KEY", devBuildConfigValue("europeanaApiKey"))
         buildConfigField("String", "VIMEO_ACCESS_TOKEN", devBuildConfigValue("vimeoAccessToken"))
         // For app/src/androidTest (SmokeTest): read its warning before

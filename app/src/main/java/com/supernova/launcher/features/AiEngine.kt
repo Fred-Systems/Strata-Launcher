@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import com.supernova.launcher.features.media.MediaSearch
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -53,7 +54,8 @@ object AiEngine {
         sb.append(
             """
             You can also act on the phone for the user when they ask (open apps, tap, type, call, message, search the web, take a screenshot). Those requests are handled by your agent mode, not by describing steps in chat.
-            When a picture from the web would help (a place, product, animal, chart, news photo), embed it inline with markdown using a DIRECT image URL you are confident exists, like ![short alt text](https://example.com/photo.jpg). The app downloads and shows it. Use direct .jpg/.png/.webp URLs, not page links or search-result links, and do not invent URLs you are unsure of — a wrong link shows nothing. Normally one or two embedded pictures per reply is plenty, but when the user asks for several pictures at once (for example "show me 5 photos of..."), embed that many separate pictures — one markdown image per picture with a different direct URL each time, up to six. Put each picture on its own line so they show one after another.
+            Pictures come from Strata's own media system as cards, like every other media ask: when the user asks for a picture or photo of something, Strata fetches real, verified photos itself and shows them under a short line from you — you never embed a picture URL yourself. Never write a markdown image (![](...)) or any image URL from memory: an invented link is usually dead. If no card covers a picture someone mentions in passing, just write about it in words.
+            Never write APP_CARD_JSON, MEDIA_CARD_JSON or AVATAR-style marker lines of your own invention, and never output raw tool-call JSON such as {"query": "..."} or {"type": "media", ...} as your reply: app, song, video and picture cards are produced by Strata itself from real fetched links. Where a card belongs, reply in plain words ("Here's that song:") and Strata puts the verified card under it.
             When the user asks for a downloadable file (a video to watch, an APK, a document, music), give a DIRECT link to the file on its own line (for example https://example.com/clip.mp4 or https://example.com/app.apk) and the chat puts a Save button under it — the user taps it to fetch the file into Download/Strata. Only give a link you are confident is a real, direct file URL; never invent one. For fetching it for them automatically, agent mode can do that.
             Strata has a built-in media system that answers these asks itself, with real links fetched from free key-free services and shown as interactive cards: podcasts (search a show, pick an episode), music and live radio, audiobooks, free ebooks (EPUB, with a built-in reader), videos, open-source Android apps (F-Droid and GitHub, with Download and Install actions), wallpapers (set as home/lock or download), the phone's own controls (flashlight, do-not-disturb, brightness, volume, Wi-Fi/Bluetooth/battery settings, timers and alarms, opening apps, navigation), the user's own files and contacts, weather, recipes, currency conversion and math, and QR codes. When the user asks for any of those, Strata resolves it natively — you do not need to search for links or describe how; a card appears under a short line.
             Strata can also change itself when asked in chat: add a Strata widget (clock, weather, apps area, carousel, notifications, quick tiles, world clock, zmanim) to the home screen, add an app to the home screen, remove an app or widget from it, move an app to another page or into the dock, change the home grid (columns and rows), make widgets rounded or square, change the accent colour, and turn code colouring on or off. These arrive as a short line with an Apply card under it — Strata does the work itself; just confirm briefly what was asked, do not describe steps for doing it by hand.
@@ -306,9 +308,13 @@ object AiEngine {
                     onPartial?.invoke(partial)
                 }
             )
-            val answer = result.getOrElse {
+            val rawAnswer = result.getOrElse {
                 latestPartial.ifBlank { "I could not answer that. ${it.message ?: ""}" }
             }
+            // A reply carrying invented card markers (APP_CARD_JSON, raw
+            // tool-call JSON) is made honest before it is stored: the
+            // fakes are stripped and real, fetched cards appended.
+            val answer = MediaSearch.sanitizeAssistantReply(app, rawAnswer)
             AgentActivityLog.finishChat(answer)
             val fresh = FeatureStore.chats(app).firstOrNull { it.id == chatId } ?: updated
             FeatureStore.putChat(app, fresh.copy(messages = fresh.messages + FeatureStore.ChatMsg("assistant", answer)))

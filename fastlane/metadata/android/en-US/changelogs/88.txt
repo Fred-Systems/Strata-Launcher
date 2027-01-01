@@ -1,0 +1,16 @@
+Strata Launcher v0.4.52
+
+Real pictures in chat and the feed
+- Ask for a picture ("show me a picture of Frank Sinatra", "photos of the moon", "what does a platypus look like") and Strata fetches real, verified photos itself — Wikipedia's lead image and search, Wikimedia Commons, Openverse, the Library of Congress, NASA, the Internet Archive, and Brave Image Search when you save a Brave key in AI settings — ranked exact-name first, then resolution and license, de-duplicated, and probe-checked so a dead link is never shown. Cards show the full-width photo with its source and license credit, tap to view full-size, plus Save, Share and Source. Counts work ("show me 5 photos of..."), up to six. Results are cached per query on the phone (Openverse's small anonymous quota is never hammered).
+- Feed posts now ask for IMAGE_QUERY (search terms naming the person/place/event in the post) instead of an image URL from memory: the post gets the best verified real photo, landscape first, stored downscaled with its credit under the picture — and only falls back to a generated image when no photo is found. Older posts' URLs still work.
+- The assistant no longer embeds markdown image URLs from memory (they were usually dead); pictures come from the fetch above.
+
+Media cards you can trust
+- A bare "play <anything>" (play Frank Sinatra New York New York) routes to the media system itself now — no more raw {"type": "media", "query": ...} blobs or "here's a song" with no player.
+- If a reply still carries invented cards (APP_CARD_JSON lines with made-up package names, raw tool-call JSON), Strata strips them and resolves the real thing — the actual F-Droid/GitHub lookup, the actual verified song — and shows those cards instead. Made-up packages like org.lichess.mobileapp become the real app.
+
+Swipes
+- A swipe-up/down action you set on a restricted app (the picker only shows it after the restricted code) opens that app regularly when you swipe, instead of "locked by admin". The lock still stands everywhere else.
+
+Fixes
+- Widgets are visible again (v0.4.51 hid them all): the new squircle corner sampled cos/sin a hair past pi/2 on the phone, producing NaN points that emptied the corner mask and erased every widget. The samples are clamped now, and the smooth squircle corners work as intended.

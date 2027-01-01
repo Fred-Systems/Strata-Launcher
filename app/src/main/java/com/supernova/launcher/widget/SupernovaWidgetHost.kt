@@ -385,8 +385,13 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         for (i in if (descending) SQUIRCLE_STEPS downTo 1 else 1..SQUIRCLE_STEPS) {
             val t = (i.toFloat() / SQUIRCLE_STEPS) * (kotlin.math.PI / 2).toFloat()
             // Parametric superellipse: (cos t)^(2/3) keeps x^3 + y^3 = r^3.
-            val cosT = kotlin.math.cos(t.toDouble())
-            val sinT = kotlin.math.sin(t.toDouble())
+            // t is a Float, so at the last step it can land a hair past
+            // pi/2 and cos/sin come back a tiny negative — Math.pow of a
+            // negative base to a fractional power is NaN, and one NaN
+            // point poisons the whole path (mask empty, widget erased).
+            // Clamp into [0, 1] first.
+            val cosT = kotlin.math.cos(t.toDouble()).coerceIn(0.0, 1.0)
+            val sinT = kotlin.math.sin(t.toDouble()).coerceIn(0.0, 1.0)
             val c = Math.pow(cosT, SQUIRCLE_POW.toDouble()).toFloat()
             val s = Math.pow(sinT, SQUIRCLE_POW.toDouble()).toFloat()
             val (px, py) = when (quadrant) {

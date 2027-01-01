@@ -2553,10 +2553,23 @@ class AiActivity : AppCompatActivity() {
                     refreshMessages()
                     return@withContext
                 }
-                storeMergedContinuation(partial, mergeContinuation(partial, continuation))
-                refreshMessages()
-                avatarResponded(continuation)
-                maybeAutoSpeak(continuation)
+                val merged = mergeContinuation(partial, continuation)
+                if (MediaSearch.hasFakeReplyMarkers(merged)) {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val clean = MediaSearch.sanitizeAssistantReply(applicationContext, merged)
+                        withContext(Dispatchers.Main) {
+                            storeMergedContinuation(partial, clean)
+                            refreshMessages()
+                            avatarResponded(clean)
+                            maybeAutoSpeak(clean)
+                        }
+                    }
+                } else {
+                    storeMergedContinuation(partial, merged)
+                    refreshMessages()
+                    avatarResponded(continuation)
+                    maybeAutoSpeak(continuation)
+                }
             }
         }
     }
@@ -2894,15 +2907,7 @@ class AiActivity : AppCompatActivity() {
                     clearLiveBubble()
                     setResponding(false)
                     if (::thinkingView.isInitialized) thinkingView.visibility = View.GONE
-                    val cur = tempChat ?: return@withContext
-                    tempChat = cur.copy(messages = cur.messages + FeatureStore.ChatMsg("assistant", answer))
-                    refreshMessages()
-                    avatarResponded(answer)
-                    maybeAutoSpeak(answer)
-                    if (!resumed) {
-                        val who = FeatureStore.aiName(this@AiActivity).ifBlank { "Strata" }
-                        FeatureStore.notifyAi(this@AiActivity, who, answer)
-                    }
+                    storeTempChatAnswer(answer)
                 }
             }
             return
@@ -2930,6 +2935,36 @@ class AiActivity : AppCompatActivity() {
         val local = (FeatureStore.chats(this).firstOrNull { it.id == chatId }?.messages.orEmpty())
         if (local.lastOrNull()?.text != text) refreshMessages() else refreshMessages()
         showLiveBubble()
+    }
+
+    // Stores a temporary-chat answer (cleaned of invented card markers
+    // first when it carries any — the resolution runs off-thread).
+    private fun storeTempChatAnswer(answer: String) {
+        fun shown(finalText: String) {
+            refreshMessages()
+            avatarResponded(finalText)
+            maybeAutoSpeak(finalText)
+            if (!resumed) {
+                val who = FeatureStore.aiName(this).ifBlank { "Strata" }
+                FeatureStore.notifyAi(this, who, finalText)
+            }
+        }
+        if (MediaSearch.hasFakeReplyMarkers(answer)) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val clean = MediaSearch.sanitizeAssistantReply(applicationContext, answer)
+                withContext(Dispatchers.Main) {
+                    val latest = tempChat ?: return@withContext
+                    tempChat = latest.copy(
+                        messages = latest.messages + FeatureStore.ChatMsg("assistant", clean)
+                    )
+                    shown(clean)
+                }
+            }
+            return
+        }
+        val cur = tempChat ?: return
+        tempChat = cur.copy(messages = cur.messages + FeatureStore.ChatMsg("assistant", answer))
+        shown(answer)
     }
 
     // A chat answer just landed: the avatar presents it (responding) for a
@@ -3434,7 +3469,25 @@ class AiActivity : AppCompatActivity() {
         }
     }
 
+    // Every assistant line lands here. One carrying invented card
+    // markers (APP_CARD_JSON, a raw {"query": ...} tool blob) is first
+    // cleaned off-thread — fakes stripped, real fetched cards appended
+    // by the media system — and only then stored and shown.
     private fun appendAssistant(text: String) {
+        if (text.isBlank()) return
+        if (MediaSearch.hasFakeReplyMarkers(text)) {
+            runCatching {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val clean = MediaSearch.sanitizeAssistantReply(applicationContext, text)
+                    withContext(Dispatchers.Main) { appendAssistantNow(clean) }
+                }
+            }.onFailure { appendAssistantNow(MediaSearch.stripFakeReplyMarkers(text)) }
+            return
+        }
+        appendAssistantNow(text)
+    }
+
+    private fun appendAssistantNow(text: String) {
         if (text.isBlank()) return
         val temp = tempChat
         if (temp != null) {
@@ -3954,6 +4007,7 @@ class AiActivity : AppCompatActivity() {
             MediaCard.TYPE_APK -> addApkCard(content, card)
             MediaCard.TYPE_EBOOK -> addEbookCard(content, card)
             MediaCard.TYPE_WALLPAPER -> addWallpaperCard(content, card)
+            MediaCard.TYPE_IMAGE -> addImageCard(content, card)
             MediaCard.TYPE_SYSTEM_CONTROL -> addSystemControlCard(content, card)
             MediaCard.TYPE_LOCAL_FINDER -> addLocalFinderCard(content, card)
             MediaCard.TYPE_UTILITY -> addUtilityCard(content, card)
@@ -4999,6 +5053,107 @@ class AiActivity : AppCompatActivity() {
         )
         cardView.addView(actions)
         content.addView(cardView)
+    }
+
+    // A fetched photo: a full-width picture with its source/license/
+    // credit caption (in the subtitle), tap to view full-size, and
+    // Save / Share / Source actions. The bytes are probe-verified by
+    // the search before the card exists, so the picture always loads.
+    @Suppress("MagicNumber")
+    private fun addImageCard(content: LinearLayout, card: MediaCard) {
+        val cardView = mediaCardShell(card, artworkPx = 0)
+        val url = card.streamOrDownloadUrl.ifBlank { card.artworkUrl }
+        val preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundResource(R.drawable.bg_nova_chip)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, NovaUi.dp(this@AiActivity, 220)
+            ).apply { topMargin = NovaUi.dp(this@AiActivity, 6) }
+            setOnClickListener {
+                if (url.isNotBlank()) {
+                    runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }.onFailure { toast("No app here can open that picture.") }
+                }
+            }
+        }
+        loadMediaArtwork(card.artworkUrl.ifBlank { url }, preview)
+        cardView.addView(preview)
+        val credit = card.payloadJson.optString("credit")
+        if (credit.isNotBlank() && credit !in card.subtitle) {
+            cardView.addView(NovaUi.body(this, credit, 11f))
+        }
+        val actions = NovaUi.row(this)
+        actions.addView(
+            NovaUi.smallButton(this, "Save") {
+                val name = mediaFileName(card, card.fileExtension.ifBlank { "jpg" })
+                val mime = when (card.fileExtension.lowercase()) {
+                    "png" -> "image/png"
+                    "webp" -> "image/webp"
+                    "gif" -> "image/gif"
+                    else -> "image/jpeg"
+                }
+                val ok = enqueueMediaDownload(
+                    url, name, Environment.DIRECTORY_PICTURES, mime, card.title
+                )
+                toast(if (ok) "Saving $name to Pictures." else "Could not start the download.")
+            }
+        )
+        actions.addView(NovaUi.smallButton(this, "Share") { shareImageCard(card) })
+        val pageUrl = card.payloadJson.optString("pageUrl")
+        if (pageUrl.isNotBlank()) {
+            actions.addView(
+                NovaUi.smallButton(this, "Source") {
+                    runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(pageUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }.onFailure { toast("No browser here can open that page.") }
+                }
+            )
+        }
+        cardView.addView(actions)
+        content.addView(cardView)
+    }
+
+    // Share fetches the verified picture to a cache file and hands it
+    // to the system share sheet through the app's FileProvider.
+    private fun shareImageCard(card: MediaCard) {
+        val url = card.streamOrDownloadUrl.ifBlank { card.artworkUrl }
+        if (url.isBlank()) {
+            toast("No picture to share.")
+            return
+        }
+        val ext = card.fileExtension.lowercase().ifBlank { "jpg" }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bytes = fetchImageBytes(url)
+            val uri = bytes?.let { data ->
+                runCatching {
+                    val file = java.io.File(cacheDir, "shared-picture.$ext")
+                    file.writeBytes(data)
+                    androidx.core.content.FileProvider.getUriForFile(
+                        this@AiActivity, "$packageName.fileprovider", file
+                    )
+                }.getOrNull()
+            }
+            withContext(Dispatchers.Main) {
+                if (uri == null) {
+                    toast("The picture would not load to share.")
+                    return@withContext
+                }
+                val intent = Intent(Intent.ACTION_SEND)
+                    .setType("image/*")
+                    .putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                runCatching {
+                    startActivity(Intent.createChooser(intent, "Share picture"))
+                }.onFailure { toast("Sharing could not start.") }
+            }
+        }
     }
 
     @Suppress("MagicNumber")
@@ -6485,6 +6640,47 @@ class AiActivity : AppCompatActivity() {
                     }
                 })
             }
+            // Brave Image Search (optional): web-wide pictures for the
+            // picture search, under its own provider name (independent
+            // of the chat provider above). No key: Brave is skipped.
+            val braveKeys = FeatureStore.apiKeys(this, "brave")
+            if (braveKeys.isNotEmpty()) {
+                val saved = braveKeys.first()
+                val masked = if (saved.length > 7) {
+                    saved.take(3) + "••••••" + saved.takeLast(2)
+                } else {
+                    "••••••"
+                }
+                val braveRow = NovaUi.row(this)
+                braveRow.addView(
+                    NovaUi.body(this, "Brave image search key: $masked", 13f, NovaUi.primaryText(this)),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                braveRow.addView(NovaUi.smallButton(this, "Remove") {
+                    FeatureStore.setApiKeys(this, "brave", emptyList())
+                    fill()
+                    toast("Brave key removed.")
+                })
+                column.addView(braveRow)
+            } else {
+                column.addView(
+                    NovaUi.body(
+                        this,
+                        "Brave image search key (optional): without one, picture search uses the free sources only.",
+                        13f, NovaUi.primaryText(this)
+                    )
+                )
+            }
+            val braveInput = NovaUi.input(this, "Brave Search API key (optional)")
+            column.addView(braveInput)
+            column.addView(NovaUi.button(this, "Save Brave key") {
+                val value = braveInput.text.toString().trim()
+                if (value.isNotBlank()) {
+                    FeatureStore.setApiKeys(this, "brave", listOf(value))
+                    fill()
+                    toast("Brave key saved on this phone.")
+                }
+            })
             // Thinking level, for the models that reason.
             val thinking = FeatureStore.thinkingLevel(this, current.name)
             val thinkRow = NovaUi.row(this)
@@ -6750,7 +6946,11 @@ class AiActivity : AppCompatActivity() {
                         append(recent)
                         append("\n")
                     }
-                    append("Reply in exactly this format:\nTITLE: <one line title>\nBODY: <the post>\nIMAGE_URL: <a direct URL of an image from the internet that fits the post, or blank if you do not know one>\nIMAGE: <one line describing an image that fits the post>")
+                    append("Reply in exactly this format:\nTITLE: <one line title>\nBODY: <the post>\n" +
+                        "IMAGE_QUERY: <short search terms naming the specific person, place, " +
+                        "event or thing the post is about, e.g. Frank Sinatra performing live>\n" +
+                        "IMAGE: <one line describing an image that fits the post, " +
+                        "used only if no real photo is found>")
                     append("\nThe BODY is plain text: never put the image URL, a markdown image, or a ")
                     append("source/link line in it — the picture is attached separately.")
                 }
@@ -6768,8 +6968,12 @@ class AiActivity : AppCompatActivity() {
                         Regex("!\\[[^\\]]*]\\((https?://[^)\\s]+)\\)").find(body)
                             ?.groupValues?.getOrNull(1).orEmpty()
                     }
+                val imageQuery = raw.lineSequence()
+                    .firstOrNull { it.startsWith("IMAGE_QUERY:") }
+                    ?.removePrefix("IMAGE_QUERY:")?.trim().orEmpty()
                 val post = FeatureStore.AiPost(
-                    title, body, imageLine.ifBlank { title }, imageUrl = imageUrl
+                    title, body, imageLine.ifBlank { title }, imageUrl = imageUrl,
+                    imageQuery = imageQuery
                 )
                 FeatureStore.addPost(this@AiActivity, post)
                 generatePostImage(post)

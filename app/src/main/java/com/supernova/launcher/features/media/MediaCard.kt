@@ -31,7 +31,7 @@ data class MediaCard(
         get() = setOf(
             TYPE_AUDIO, TYPE_VIDEO, TYPE_APK, TYPE_EBOOK,
             TYPE_WALLPAPER, TYPE_SYSTEM_CONTROL, TYPE_LOCAL_FINDER, TYPE_UTILITY,
-            TYPE_CONVERTER
+            TYPE_CONVERTER, TYPE_IMAGE
         )
 
     fun toJson(): JSONObject {
@@ -62,6 +62,10 @@ data class MediaCard(
         // An on-device conversion of a file the user attached in chat:
         // running (progress), done (result file to open/share) or error.
         const val TYPE_CONVERTER = "converter_card"
+        // A fetched photo (UnifiedImages): full-width image with a
+        // source/credit caption; payloadJson carries source, license,
+        // pageUrl and the pixel size for the caption.
+        const val TYPE_IMAGE = "image"
 
         // The utility card's sub-kinds, in payloadJson's "utility" field.
         const val UTIL_WEATHER = "weather"
@@ -93,6 +97,7 @@ data class MediaCard(
                 "music", "song", "songs", "track", "tracks",
                 "radio", "station", "live", "livestream", "stream" -> TYPE_AUDIO
                 "converter", "conversion", "convert" -> TYPE_CONVERTER
+                "image", "images", "photo", "photos", "picture", "pictures" -> TYPE_IMAGE
                 else -> rawType
             }
             val title = json.optString("title")

@@ -29,7 +29,65 @@ object MediaSearch {
         return mediaQueryFromToolJson(text) != null ||
             MEDIA_PHRASES.any { it in t } ||
             MathProbe.isMath(t) ||
-            CURRENCY_VISIBLE.containsMatchIn(t)
+            CURRENCY_VISIBLE.containsMatchIn(t) ||
+            pictureAsk(text) != null ||
+            APP_DOWNLOAD_INTENT.containsMatchIn(t) ||
+            playIntent(t)
+    }
+
+    // "Play <anything>" is a media ask: the model used to answer it with
+    // a fake tool-call blob ({"type": "media", "query": ...}) or bare
+    // words and no card, because the routing only knew "play music / a
+    // song". Games stay out (play chess is a chat ask, not a search);
+    // a failed music search falls through to a normal chat answer.
+    private fun playIntent(t: String): Boolean =
+        PLAY_INTENT.containsMatchIn(t) && PLAY_EXCLUDED.none { it in t }
+
+    private val PLAY_INTENT = Regex("\\b(?:play|stream|put on)\\s+\\S+")
+    private val PLAY_EXCLUDED = listOf(
+        "chess", "tic-tac", "tic tac", "sudoku", "crossword", "video game",
+        "board game", "game of ", "hide and seek", "poker", "solitaire"
+    )
+
+    // "Download/get/install/find ... app/apk": an open-source app ask,
+    // even when the word "apk" never appears ("get me a chess app").
+    private val APP_DOWNLOAD_INTENT =
+        Regex("\\b(?:download|install|get|find|search for)\\b.{0,40}?\\b(?:apk|apps?|application)\\b")
+
+    // A picture ask: "show me 3 photos of X", "picture of X", "what does
+    // X look like". Returns the search words and how many pictures were
+    // asked for (1 for a singular ask, 3 for a bare plural, capped at 6).
+    @Suppress("MagicNumber")
+    internal fun pictureAsk(text: String): Pair<String, Int>? {
+        val trimmed = text.trim().trimEnd('?').trim()
+        val lookLike = Regex("(?i)^what does (.+?) look like$").matchEntire(trimmed)
+        if (lookLike != null) {
+            val query = cleanMediaQuery(lookLike.groupValues[1])
+            return if (query.isBlank()) null else query to 1
+        }
+        val noun = Regex("(?i)\\b(pictures?|photos?|images?)\\s+of\\s+").find(trimmed)
+            ?: return null
+        val rest = trimmed.substring(noun.range.last + 1)
+        val query = cleanMediaQuery(rest)
+        if (query.isBlank()) return null
+        val before = trimmed.substring(0, noun.range.first).trim()
+        val numberWord = Regex("(?i)(\\d+|one|two|three|four|five|six|a few|several|some)\\s*$")
+            .find(before)?.groupValues?.get(1)?.lowercase()
+        val parsed = when (numberWord) {
+            "one" -> 1
+            "two" -> 2
+            "three" -> 3
+            "four" -> 4
+            "five" -> 5
+            "six" -> 6
+            "a few" -> 3
+            "several" -> 4
+            "some" -> 3
+            else -> numberWord?.toIntOrNull()
+        }
+        val plural = noun.groupValues[1].lowercase().endsWith("s")
+        val count = (parsed ?: if (plural) 3 else 1).coerceIn(1, 6)
+        return query to count
     }
 
     // A tool-call the chat model was told about but cannot actually make
@@ -56,6 +114,159 @@ object MediaSearch {
     // A raw tool-call blob's query: {"query": "..."} (or "Query").
     private val TOOL_QUERY_PATTERN =
         Regex("(?:\"query\"|\"Query\")\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+
+
+    // -- Fake cards in model replies ---------------------------------------------
+    // The model sometimes answers with marker lines it invented —
+    // APP_CARD_JSON: {"packageName": "org.lichess.mobileapp", ...} with a
+    // made-up package — or a raw tool-call blob ({"type": "media",
+    // "query": ...}). Neither renders as a card. Strata strips both and
+    // resolves the real thing itself (the F-Droid/GitHub lookup, the
+    // media search), appending genuine MEDIA_CARD_JSON cards — the same
+    // stored shape the chat already parses. Real stored cards (lines
+    // carrying MEDIA_CARD_JSON:) are never touched.
+
+    private const val REAL_CARD_MARKER = "MEDIA_CARD_JSON:"
+
+    private val APP_CARD_PATTERN = Regex("APP_CARD_JSON:\\s*(\\{[^}\\n]*\\})")
+    private val MEDIA_BLOB_PATTERN =
+        Regex("\\{\\s*\"(?:type\"\\s*:\\s*\"media\"|query\"\\s*:)[^}\\n]*\\}")
+
+    // Does this assistant text carry a fake marker Strata must replace?
+    fun hasFakeReplyMarkers(text: String): Boolean {
+        if ("APP_CARD_JSON" in text) return true
+        return text.lineSequence().any { line ->
+            REAL_CARD_MARKER !in line && MEDIA_BLOB_PATTERN.containsMatchIn(line)
+        }
+    }
+
+    // The search words of every fake APP_CARD_JSON, in order: an explicit
+    // query/title/name when the model gave one, else the package name
+    // humanised ("org.lichess.mobileapp" searches as "lichess").
+    internal fun fakeAppQueries(text: String): List<String> =
+        APP_CARD_PATTERN.findAll(text).mapNotNull { match ->
+            val obj = match.groupValues[1]
+            jsonStringField(obj, "query")
+                ?: jsonStringField(obj, "title")
+                ?: jsonStringField(obj, "name")
+                ?: jsonStringField(obj, "packageName")?.let { appQueryFromFakePackage(it) }
+        }.filter { it.isNotBlank() }.toList()
+
+    // The queries of every raw media tool blob outside real card lines.
+    internal fun fakeMediaQueries(text: String): List<String> =
+        text.lineSequence()
+            .filter { REAL_CARD_MARKER !in it }
+            .flatMap { line ->
+                MEDIA_BLOB_PATTERN.findAll(line).mapNotNull { match ->
+                    TOOL_QUERY_PATTERN.find(match.value)?.groupValues?.get(1)
+                        ?.replace("\\\"", "\"")?.replace("\\\\", "\\")?.trim()
+                        ?.ifBlank { null }
+                }
+            }
+            .filter { it.isNotBlank() }
+            .toList()
+
+    private fun jsonStringField(obj: String, field: String): String? =
+        Regex("\"" + Regex.escape(field) + "\"\\s*:\\s*\"([^\"]*)\"")
+            .find(obj)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+
+    internal fun appQueryFromFakePackage(pkg: String): String {
+        val generic = setOf(
+            "com", "org", "net", "io", "app", "android", "mobileapp", "mobile",
+            "free", "fdroid", "opensource"
+        )
+        val parts = pkg.lowercase().split('.')
+            .filter { it.isNotBlank() && it !in generic }
+        return parts.joinToString(" ").ifBlank { pkg.substringAfterLast('.') }
+    }
+
+    // The reply with every fake marker (and any code fence left empty by
+    // removing one) taken out. Real MEDIA_CARD_JSON lines pass through.
+    internal fun stripFakeReplyMarkers(text: String): String {
+        val withoutFakes = text.lineSequence().map { line ->
+            if (REAL_CARD_MARKER in line) {
+                line
+            } else {
+                MEDIA_BLOB_PATTERN.replace(APP_CARD_PATTERN.replace(line, ""), "")
+            }
+        }.toList()
+        return dropEmptyFences(withoutFakes)
+            .joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+    }
+
+    // Lines with code fences removed when the fence held nothing but
+    // (now-removed) fake markers; an unclosed fence is kept as written.
+    private fun dropEmptyFences(lines: List<String>): List<String> {
+        fun isFence(line: String): Boolean = line.trimStart().startsWith("```")
+        fun fenceEnd(from: Int): Int {
+            var j = from + 1
+            while (j < lines.size && !isFence(lines[j])) j++
+            return j
+        }
+        val kept = mutableListOf<String>()
+        var i = 0
+        while (i < lines.size) {
+            if (!isFence(lines[i])) {
+                kept += lines[i]
+                i++
+            } else {
+                val end = fenceEnd(i)
+                val hasContent = (i + 1 until end).any { lines[it].isNotBlank() }
+                if (end >= lines.size || hasContent) {
+                    kept += lines.subList(i, minOf(end + 1, lines.size))
+                }
+                i = end + 1
+            }
+        }
+        return kept
+    }
+
+    // A model reply made honest: fakes stripped, real cards resolved and
+    // appended in the stored MEDIA_CARD_JSON shape. Fast path (no fakes)
+    // returns the text untouched. Call off the main thread.
+    suspend fun sanitizeAssistantReply(context: Context, text: String): String {
+        if (!hasFakeReplyMarkers(text)) return text
+        val appCards = fakeAppQueries(text).distinct().mapNotNull { query ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                MediaFetchers.searchApk(query)
+            }
+        }.distinctBy { it.packageName }.map { apkCard(it) }
+        val mediaCards = fakeMediaQueries(text).distinct().flatMap { query ->
+            resolve(context, "play $query song")?.cards.orEmpty()
+        }
+        val cards = appCards + mediaCards
+        val capped = cards.take(MediaCard.maxCards())
+        val visible = stripFakeReplyMarkers(text).ifBlank {
+            capped.firstOrNull()?.let { "Here you go — ${it.title}." }
+                ?: "I couldn't pull that up just now."
+        }
+        val stored = capped.joinToString("") {
+            "\n" + REAL_CARD_MARKER + " " + it.toJson().toString()
+        }
+        return visible + stored
+    }
+
+    // The apk card for a fetched hit (the chat ask and the reply
+    // sanitizer build the same card from the same fetch).
+    internal fun apkCard(hit: MediaFetchers.ApkHit): MediaCard {
+        val payload = JSONObject()
+            .put("source", hit.source)
+            .put("versionName", hit.versionName)
+        val versionPart = if (hit.versionName.isBlank()) "" else " · v${hit.versionName}"
+        return MediaCard(
+            mediaType = MediaCard.TYPE_APK,
+            title = hit.title,
+            subtitle = "${hit.source}$versionPart · open source",
+            artworkUrl = hit.iconUrl,
+            streamOrDownloadUrl = hit.downloadUrl,
+            fileExtension = "apk",
+            versionName = hit.versionName,
+            packageName = hit.packageName,
+            payloadJson = payload
+        )
+    }
 
     private val MEDIA_PHRASES = listOf(
         "podcast", "audiobook", "audiobook ", "radio station", "live radio",
@@ -154,6 +365,7 @@ object MediaSearch {
         ebookResult(text, t)?.let { return it }
         apkResult(text, t)?.let { return it }
         wallpaperResult(text, t)?.let { return it }
+        pictureResult(context, text)?.let { return it }
         radioResult(text, t)?.let { return it }
         musicResult(text, t)?.let { return it }
         videoResult(text, t)?.let { return it }
@@ -689,31 +901,16 @@ object MediaSearch {
 
     private fun apkResult(text: String, t: String): MediaSearchResult? {
         if (!(".apk" in t || " apk" in t || "apk " in t || "fdroid" in t || "f-droid" in t ||
-                "open source app" in t || "open-source app" in t
+                "open source app" in t || "open-source app" in t ||
+                APP_DOWNLOAD_INTENT.containsMatchIn(t)
             )
         ) return null
         val query = cleanMediaQuery(text, "apk", "apks", "app", "apps", "fdroid", "f-droid")
         if (query.isBlank()) return null
         val hit = MediaFetchers.searchApk(query) ?: return null
-        val payload = JSONObject()
-            .put("source", hit.source)
-            .put("versionName", hit.versionName)
-        val versionPart = if (hit.versionName.isBlank()) "" else " · v${hit.versionName}"
         return MediaSearchResult(
             "Found ${hit.title} on ${hit.source} — download it, or install it straight away.",
-            listOf(
-                MediaCard(
-                    mediaType = MediaCard.TYPE_APK,
-                    title = hit.title,
-                    subtitle = "${hit.source}$versionPart · open source",
-                    artworkUrl = hit.iconUrl,
-                    streamOrDownloadUrl = hit.downloadUrl,
-                    fileExtension = "apk",
-                    versionName = hit.versionName,
-                    packageName = hit.packageName,
-                    payloadJson = payload
-                )
-            )
+            listOf(apkCard(hit))
         )
     }
 
@@ -745,6 +942,50 @@ object MediaSearch {
         )
     }
 
+    // -- Pictures ------------------------------------------------------------------------------------------
+
+    // "Show me a picture of X": the unified image search's verified
+    // photos as image cards (full-width, source/credit caption). The
+    // optional Brave key (saved in AI settings) widens the sources;
+    // without it Brave is skipped silently.
+    private fun pictureResult(context: Context, text: String): MediaSearchResult? {
+        val (query, count) = pictureAsk(text) ?: return null
+        if (query.isBlank()) return null
+        val braveKey = com.supernova.launcher.features.FeatureStore.apiKey(context, "brave")
+        val hits = UnifiedImages.searchVerifiedImages(
+            context, query, braveKey, preferLandscape = false, count = count
+        )
+        if (hits.isEmpty()) return null
+        val cards = hits.map { hit ->
+            val caption = listOfNotNull(
+                hit.source.ifBlank { null },
+                hit.license.ifBlank { null }?.let { "License: $it" },
+                hit.credit.ifBlank { null }
+            ).joinToString(" · ")
+            MediaCard(
+                mediaType = MediaCard.TYPE_IMAGE,
+                title = hit.title.ifBlank { query },
+                subtitle = caption,
+                artworkUrl = hit.thumbnailUrl.ifBlank { hit.url },
+                streamOrDownloadUrl = hit.url,
+                fileExtension = hit.ext,
+                payloadJson = JSONObject()
+                    .put("source", hit.source)
+                    .put("license", hit.license)
+                    .put("credit", hit.credit)
+                    .put("pageUrl", hit.pageUrl)
+                    .put("width", hit.width)
+                    .put("height", hit.height)
+            )
+        }
+        val answer = if (hits.size == 1) {
+            "Here's a picture of $query."
+        } else {
+            "Here are ${hits.size} pictures of $query."
+        }
+        return MediaSearchResult(answer, cards)
+    }
+
     // -- Radio ---------------------------------------------------------------------------------------------
 
     private fun radioResult(text: String, t: String): MediaSearchResult? {
@@ -773,7 +1014,8 @@ object MediaSearch {
 
     private fun musicResult(text: String, t: String): MediaSearchResult? {
         val playMusic = Regex("\\b(play|stream)\\b.{0,30}\\b(music|song|track|by)\\b").containsMatchIn(t) ||
-            "some music" in t || "music by" in t || "song called" in t || "song name" in t
+            "some music" in t || "music by" in t || "song called" in t || "song name" in t ||
+            (playIntent(t) && listOf("video", "trailer", "movie", "clip").none { it in t })
         if (!playMusic) return null
         val query = cleanMediaQuery(text, "song", "songs", "track", "tracks", "music", "tune")
         if (query.isBlank()) return null
