@@ -95,6 +95,32 @@ class MediaSystemTest {
         assertTrue(MediaSearch.looksMedia("mute the sound"))
     }
 
+    // -- Raw tool-call blobs -----------------------------------------------------------
+
+    @Test
+    fun `a raw tool-call blob is a media query`() {
+        assertEquals(
+            "Frank Sinatra New York New York",
+            MediaSearch.mediaQueryFromToolJson(
+                "{\"query\": \"Frank Sinatra New York New York\"}"
+            )
+        )
+        assertEquals(
+            "Frank Sinatra New York New York",
+            MediaSearch.mediaQueryFromToolJson(
+                "```json\n{\"query\": \"Frank Sinatra New York New York\"}\n```"
+            )
+        )
+        assertTrue(MediaSearch.looksMedia("{\"query\": \"playlist\"}"))
+    }
+
+    @Test
+    fun `non-media JSON does not carry a query`() {
+        assertNull(MediaSearch.mediaQueryFromToolJson("{\"other\": 1}"))
+        assertNull(MediaSearch.mediaQueryFromToolJson("not json at all"))
+        assertNull(MediaSearch.mediaQueryFromToolJson("{\"query\": \"\"}"))
+    }
+
     // -- Launcher ops (Strata changing itself) --------------------------------------------
 
     @Test

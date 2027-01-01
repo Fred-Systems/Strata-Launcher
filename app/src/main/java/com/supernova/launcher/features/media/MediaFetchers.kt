@@ -1,5 +1,6 @@
 package com.supernova.launcher.features.media
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -1147,11 +1148,14 @@ object MediaFetchers {
         return githubApk(query)
     }
 
-    // F-Droid: its package search is a page, its package data is JSON. The
-    // API answers with the package's suggested version (no per-apk list, no
-    // display name), and the apk itself lives at
-    // repo/<package>_<suggestedVersionCode>.apk — reading an "apks" array
-    // that is not there is what made every F-Droid install fail.
+    // F-Droid: its package search is a page and its per-package API is
+    // gone (404s now); the repo index (index-v1.json) is the ground
+    // truth both replaced it with. It is far too big to fetch per ask,
+    // so only the candidate packages' entries are pulled from it: the
+    // search page names candidates (scored as before), then the index
+    // is fetched once and each wanted package's version array is cut
+    // out of it, keeping the newest version's apkName — the only name
+    // guaranteed to exist at /repo/<apkName>.
     private fun fdroidApk(query: String): ApkHit? {
         val searchHtml = httpGet(
             "https://f-droid.org/packages/?q=" + enc(query), browser = true
@@ -1162,28 +1166,73 @@ object MediaFetchers {
             .filter { it != "packages" }
             .distinct()
             .sortedByDescending { fdroidScore(it, query) }
+            .take(4)
             .toList()
-        for (pkg in packageNames.take(4)) {
-            val info = json(httpGet("https://f-droid.org/api/v1/packages/$pkg")) ?: continue
-            val suggested = info.optInt("suggestedVersionCode", 0)
-            if (suggested <= 0) continue
-            var versionName = ""
-            val packages = info.optJSONArray("packages")
-            for (i in 0 until (packages?.length() ?: 0)) {
-                val entry = packages?.optJSONObject(i) ?: continue
-                if (entry.optInt("versionCode") == suggested) {
-                    versionName = entry.optString("versionName")
-                    break
-                }
-            }
+        if (packageNames.isEmpty()) return null
+        val index = httpGet("https://f-droid.org/repo/index-v1.json") ?: return null
+        for (pkg in packageNames) {
+            val entry = newestIndexEntry(index, pkg) ?: continue
+            val apkName = entry.optString("apkName")
+            if (apkName.isBlank()) continue
             return ApkHit(
                 title = fdroidTitle(pkg),
                 packageName = pkg,
-                versionName = versionName,
-                downloadUrl = "https://f-droid.org/repo/${pkg}_$suggested.apk",
+                versionName = entry.optString("versionName"),
+                downloadUrl = "https://f-droid.org/repo/$apkName",
                 iconUrl = "https://f-droid.org/data/icons/$pkg.128.png",
                 source = "F-Droid"
             )
+        }
+        return null
+    }
+
+    // The newest version entry of [pkg] in the repo index.
+    private fun newestIndexEntry(index: String, pkg: String): JSONObject? {
+        val versions = packageVersions(index, pkg) ?: return null
+        val entries = runCatching { JSONArray(versions) }.getOrNull() ?: return null
+        var best: JSONObject? = null
+        for (i in 0 until entries.length()) {
+            val entry = entries.optJSONObject(i) ?: continue
+            if (best == null || entry.optInt("versionCode") > best.optInt("versionCode")) {
+                best = entry
+            }
+        }
+        return best
+    }
+
+    // The raw version array `[...]` of [pkg] in the index text, cut by
+    // bracket depth: version entries hold nested arrays, so a regex to
+    // the first `]` is not enough.
+    private fun packageVersions(index: String, pkg: String): String? {
+        val key = index.indexOf("\"$pkg\":")
+        if (key < 0) return null
+        val open = index.indexOf('[', key)
+        if (open < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = open
+        while (i < index.length) {
+            val c = index[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '[' -> depth++
+                    ']' -> {
+                        depth--
+                        if (depth == 0) return index.substring(open, i + 1)
+                    }
+                }
+            }
+            i++
         }
         return null
     }

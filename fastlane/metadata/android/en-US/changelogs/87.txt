@@ -1,0 +1,18 @@
+Strata Launcher v0.4.51
+
+Apps area
+- The icon-size setting above 100% now grows the icons step by step: the space around each icon is given back (the widget's outer padding, the cell padding and a shown label's size shrink as the scale rises past 100%), so the icons grow without ever being clipped. At or below 100% nothing changes, and the baked icon bitmap still caps at the cell's own size (the parcel size never grows).
+- The apps-area config now scrolls as one: the heading, the settings, the search, the app list and Save all move together instead of the list being squeezed into a fixed area at the bottom.
+
+Widgets
+- Widget corners are now a smooth superellipse (squircle, exponent 3) for Strata plates and masks, and third-party widgets are re-asserted onto that same shape — the "cut" circle look is gone.
+
+Media
+- A raw tool-call blob in chat ({"query": "..."}) is intercepted: the query runs as the media search ("play <query> song") instead of showing as raw JSON text.
+- F-Droid lookups use the repo index (index-v1.json) instead of the dead per-package API: the newest version's exact apkName is used (e.g. lichess is org.lichess.mobileV2), so APK installs work again.
+
+Install
+- Installing an APK on Android 8+ opens the unknown-apps permission screen first, and the install continues by itself when you return with the right granted.
+
+Settings
+- "Check for updates" is now its own Updates section, outside Features.

@@ -72,21 +72,32 @@ class ApkDownloadHelper(private val context: Context) {
             safeName
         }
 
+    // Whether Strata may install packages right now (Android 8+ asks
+    // per app; before that the right is not gated this way).
+    fun canInstall(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            context.packageManager.canRequestPackageInstalls()
+
+    // The system screen where that right is granted, for this app.
+    fun installPermissionIntent(): Intent? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        return Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
     // Action 2: the unknown-sources right, then the apk into the cache and
     // Android's installer. True when the installer was opened; false when
-    // the grant screen was shown instead (tap Install again after) or the
-    // fetch failed.
+    // the grant screen was shown instead (the caller re-checks on return
+    // and retries — see AiActivity's installApkCard) or the fetch failed.
     @Suppress("ReturnCount")
     suspend fun downloadAndInstall(apkUrl: String, fileName: String): Boolean {
         if (apkUrl.isBlank()) return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            val settingsIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { context.startActivity(settingsIntent) }
+        if (!canInstall()) {
+            installPermissionIntent()?.let { intent ->
+                runCatching { context.startActivity(intent) }
+            }
             return false
         }
         val safeName = if (fileName.endsWith(".apk", ignoreCase = true)) {

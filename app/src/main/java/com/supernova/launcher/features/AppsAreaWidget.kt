@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.sqrt
+import kotlin.math.roundToInt
 
 // The apps area widget: the apps picked for this instance, laid out to
 // fit whatever area the widget is dragged to — icons grow and shrink
@@ -117,7 +118,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
 
     // The app rows of one update: a square-ish grid for the area's shape,
     // icons rendered at their cells' own resolution.
-    @Suppress("LongParameterList")
+    @Suppress("LongParameterList", "MagicNumber")
     private fun drawRows(
         context: Context,
         views: RemoteViews,
@@ -151,8 +152,24 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         // The widget's own icon-size setting, as a share of the cell the
         // icon is drawn at (padding baked into the bitmap, so the grid
         // itself never changes), and whether names show under the icons.
-        val iconFraction = FeatureStore.appsAreaIconScale(context, id).coerceAtMost(1f)
+        // Above 100% the baked fraction stays 1 (no clipped edges) and
+        // the space around it is given back instead — cell padding and
+        // the widget's outer padding shrink (see appCell / the root
+        // padding below), so the icon measurably grows step by step.
+        val iconScale = FeatureStore.appsAreaIconScale(context, id)
+        val iconFraction = iconScale.coerceAtMost(1f)
         val showLabels = FeatureStore.appsAreaShowLabels(context, id)
+        // The outer padding gives back its share as the scale rises
+        // past 100% (10dp at 100%, ~4dp at 150%, anything at or below
+        // 100% unchanged) — set on the root here, once per update.
+        val outerPadDp = (OUTER_PAD_DP -
+            (iconScale - 1f).coerceIn(0f, 0.5f) * OUTER_PAD_RECLAIM_DP).roundToInt()
+        if (outerPadDp != OUTER_PAD_DP) {
+            val padPx = (outerPadDp * density).roundToInt()
+            views.setViewPadding(
+                R.id.widget_apps_area_root, padPx, padPx, padPx, padPx
+            )
+        }
         val chunks = apps.chunked(cols)
         chunks.forEachIndexed { rowIndex, rowApps ->
             val row = RemoteViews(context.packageName, R.layout.widget_apps_area_row)
@@ -164,7 +181,10 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
             rowApps.forEach { app ->
                 row.addView(
                     R.id.widget_apps_area_row_root,
-                    appCell(context, app, id, iconPx, labelsOnly, iconFraction, showLabels)
+                    appCell(
+                        context, app, id, iconPx, labelsOnly,
+                        iconFraction, iconScale, showLabels
+                    )
                 )
             }
             if (lastRowPad > 0f) {
@@ -175,7 +195,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
     }
 
     // One app's cell: its label, its icon, and the tap that opens it.
-    @Suppress("LongParameterList")
+    @Suppress("LongParameterList", "MagicNumber")
     private fun appCell(
         context: Context,
         app: CarouselApp,
@@ -183,6 +203,7 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         iconPx: Int,
         labelsOnly: Boolean,
         iconFraction: Float,
+        iconScale: Float,
         showLabels: Boolean
     ): RemoteViews {
         val cell = RemoteViews(context.packageName, R.layout.widget_apps_area_cell)
@@ -195,6 +216,27 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         // Names off: the icon takes the whole cell (its height weight
         // redistributes once the label is gone).
         if (!showLabels) cell.setViewVisibility(R.id.widget_apps_area_label, View.GONE)
+        // Above 100% the icon grows by reclaiming space, never by
+        // drawing past its bitmap: cell padding 3dp → 0 across
+        // 100–150% (at or below 100% it is exactly as designed), and a
+        // shown label shrinks a little to hand height back. The bitmap
+        // itself is rendered at the single baked fraction (≤1), so
+        // edges are never clipped and the parcel size never grows.
+        if (iconScale > 1f) {
+            val density = context.resources.displayMetrics.density
+            val excess = (iconScale - 1f).coerceIn(0f, 0.5f)
+            val padPx = ((1f - excess * 2f).coerceAtLeast(0f) *
+                CELL_PAD_DP * density).roundToInt()
+            cell.setViewPadding(R.id.widget_apps_area_cell, padPx, padPx, padPx, padPx)
+            if (showLabels) {
+                val labelSp = LABEL_SP * (1f - excess * LABEL_SHRINK).coerceAtLeast(0.7f)
+                cell.setTextViewTextSize(
+                    R.id.widget_apps_area_label,
+                    android.util.TypedValue.COMPLEX_UNIT_SP,
+                    labelSp
+                )
+            }
+        }
         if (!labelsOnly) {
             cell.setImageViewBitmap(
                 R.id.widget_apps_area_icon, iconBitmap(context, app, iconPx, iconFraction)
@@ -414,6 +456,16 @@ class AppsAreaWidgetProvider : AppWidgetProvider() {
         // A widget's size when the system hasn't said yet.
         private const val DEFAULT_AREA_DP = 240
         private const val MIN_AREA_DP = 80
+
+        // Icon-size growth past 100% reclaims this space (the baked
+        // bitmap fraction caps at 1, so nothing is ever clipped):
+        // the widget's outer padding 10dp → ~4dp by 150%, each cell's
+        // 3dp padding → 0, and a shown label's 11sp shrinks up to 30%.
+        private const val OUTER_PAD_DP = 10
+        private const val OUTER_PAD_RECLAIM_DP = 12f
+        private const val CELL_PAD_DP = 3f
+        private const val LABEL_SP = 11f
+        private const val LABEL_SHRINK = 0.6f
 
         // The apps this instance shows right now, in order: locked apps
         // out (unless just revealed by their code), and inside Safe Mode

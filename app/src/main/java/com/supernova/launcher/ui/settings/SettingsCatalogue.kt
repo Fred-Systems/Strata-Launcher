@@ -46,11 +46,9 @@ import com.supernova.launcher.ui.LabelConfig
 import com.supernova.launcher.ui.LabelContext
 import com.supernova.launcher.ui.LabelOverride
 import com.supernova.launcher.ui.LabelStyler
-import com.supernova.launcher.ui.LaunchAnimation
 import com.supernova.launcher.ui.NavBarButtons
 import com.supernova.launcher.ui.StatusBarIcons
 import com.supernova.launcher.ui.theme.AccentColor
-import com.supernova.launcher.ui.theme.PaletteSourceMode
 import com.supernova.launcher.ui.theme.SurfaceId
 import com.supernova.launcher.ui.theme.ThemeMode
 import com.supernova.launcher.ui.LauncherViewModel
@@ -2566,13 +2564,6 @@ object SettingsCatalogue {
                     set = { viewModel.set(Pref.aiFeedLengthWords, it) },
                     display = { context.getString(R.string.opacity_percent, it).replace("%", " words") }
                 ),
-                SettingItem.Row(
-                    R.string.nova_updates_title,
-                    subtitle = { context.getString(R.string.nova_updates_summary) },
-                    onClick = actions.openUpdates,
-                    look = SettingItem.RowLook(R.drawable.ic_feat_updates)
-                ),
-
                 SettingItem.Toggle(
                     R.string.nova_locked_visible,
                     get = { it.lockedAppsVisible },
@@ -2642,6 +2633,19 @@ object SettingsCatalogue {
                     onClick = actions.clearIconCache,
                     look = SettingItem.RowLook(end = 0)
                 ).describedBy(R.string.labs_clear_icon_cache_summary)
+            )
+        ),
+        // Updates on their own, outside Features: one tap to check for a
+        // newer Strata release and download/install it.
+        SettingsSection(
+            R.string.nova_updates_section,
+            listOf(
+                SettingItem.Row(
+                    R.string.nova_updates_title,
+                    subtitle = { context.getString(R.string.nova_updates_summary) },
+                    onClick = actions.openUpdates,
+                    look = SettingItem.RowLook(R.drawable.ic_feat_updates)
+                )
             )
         ),
         // Every access Strata can ask for, each with its state; a tap

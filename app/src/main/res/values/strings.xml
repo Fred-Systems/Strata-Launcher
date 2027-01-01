@@ -1391,6 +1391,7 @@
 
     <!-- Strata Launcher additions -->
     <string name="nova_section">Features</string>
+    <string name="nova_updates_section">Updates</string>
     <string name="section_features_subtitle">Safe Mode, AI, limits and more</string>
     <string name="nova_ai_title">AI assistant</string>
     <string name="nova_ai_summary">Chat, agent, memory and providers</string>

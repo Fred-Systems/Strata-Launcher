@@ -38,27 +38,42 @@ class AppsAreaConfigActivity : AppCompatActivity() {
         chosen += FeatureStore.appsAreaApps(this, widgetId)
 
         val root = NovaUi.root(this)
-        root.addView(NovaUi.title(this, "Apps area"))
-        root.addView(NovaUi.body(this,
+        // The whole setup scrolls as one: headings, settings, search,
+        // the app list and Save all ride the same scroll, so scrolling
+        // down moves everything down — instead of a small fixed area
+        // at the bottom squeezing the picker into its own window (the
+        // weighted inner list never measured right inside this root).
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setFillViewport(true)
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        scroll.addView(column)
+        root.addView(scroll)
+        column.addView(NovaUi.title(this, "Apps area"))
+        column.addView(NovaUi.body(this,
             "Tick the apps that live in this area. They resize to fit the widget at any size, and " +
                 "draw with your home-screen icon look (shape, icon pack and each app's own Edit). " +
                 "On the widget itself, hold an app and move it to rearrange them."))
-        addDisplaySettings(root)
+        addDisplaySettings(column)
         filter = EditText(this).apply {
             hint = "Search apps..."
             setSingleLine(true)
             setTextColor(NovaUi.primaryText(this@AppsAreaConfigActivity))
         }
-        root.addView(filter)
+        column.addView(filter)
         listColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply {
-            addView(listColumn)
-            layoutParams = LinearLayout.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        }
-        root.addView(scroll)
-        root.addView(NovaUi.button(this, "Save apps") { save() })
+        column.addView(listColumn)
+        column.addView(NovaUi.button(this, "Save apps") { save() })
         setContentView(root)
         filter.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit

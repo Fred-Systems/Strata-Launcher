@@ -10,7 +10,6 @@ import android.content.IntentSender
 import android.graphics.Canvas
 import android.graphics.Outline
 import android.graphics.Paint
-import android.graphics.RectF
 import android.graphics.Color
 import android.os.Bundle
 import android.text.TextUtils
@@ -24,6 +23,18 @@ import android.widget.TextView
 import java.util.Collections
 import java.util.WeakHashMap
 import kotlin.math.abs
+
+// The squircle's shape: exponent 3 (sampled x^3 + y^3 = r^3), 12 points
+// per corner, quadrant tags for the four arcs. File-level because the
+// corner path helpers below are members of the host view.
+private const val SQUIRCLE_POW = 2f / 3f
+private const val SQUIRCLE_STEPS = 12
+
+// The four corners, as path tags: which arc of the superellipse each
+// squircleCorner call sweeps.
+private enum class SquircleCorner {
+    TOP_RIGHT, BOTTOM_RIGHT, BOTTOM_LEFT, TOP_LEFT
+}
 
 // Host returning our own host-view subclass so every created widget gets the
 // corner clip and the long-press interception.
@@ -327,8 +338,65 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         val top = if (inset.inUse) inset.y else 0f
         val right = if (inset.inUse) w - inset.x else w.toFloat()
         val bottom = if (inset.inUse) h - inset.y else h.toFloat()
-        maskCanvas.drawRoundRect(left, top, right, bottom, radius, radius, maskFill)
+        // A superellipse (squircle) corner, not a circle: measured off
+        // the phone, the corners users like follow the squircle curve —
+        // staying closer to the edges, then sweeping in — where a plain
+        // circle reads as a cut where the arc meets the side. The path
+        // is drawn with the same anti-aliased fill paint.
+        if (radius <= 0f) {
+            maskCanvas.drawRect(left, top, right, bottom, maskFill)
+        } else {
+            maskCanvas.drawPath(squirclePath(left, top, right, bottom, radius), maskFill)
+        }
         return cornerMaskBitmap!!
+    }
+
+    // A rounded rect whose corners are superellipses (exponent 3, the
+    // iOS-style squircle): straight edges joined by the curve, one path.
+    private fun squirclePath(
+        left: Float, top: Float, right: Float, bottom: Float, radius: Float
+    ): android.graphics.Path {
+        val r = radius.coerceAtMost(minOf(right - left, bottom - top) / 2f)
+        val path = android.graphics.Path()
+        path.moveTo(left + r, top)
+        path.lineTo(right - r, top)
+        squircleCorner(path, right - r, top + r, SquircleCorner.TOP_RIGHT, r)
+        path.lineTo(right, bottom - r)
+        squircleCorner(path, right - r, bottom - r, SquircleCorner.BOTTOM_RIGHT, r)
+        path.lineTo(left + r, bottom)
+        squircleCorner(path, left + r, bottom - r, SquircleCorner.BOTTOM_LEFT, r)
+        path.lineTo(left, top + r)
+        squircleCorner(path, left + r, top + r, SquircleCorner.TOP_LEFT, r)
+        path.close()
+        return path
+    }
+
+    // One corner arc, sampled on the superellipse (exponent 3, so
+    // x^3 + y^3 = r^3): the points leave along the edge the path is on
+    // and land on the next, hugging the corner more than a circle does.
+    private fun squircleCorner(
+        path: android.graphics.Path, cx: Float, cy: Float,
+        quadrant: SquircleCorner, r: Float
+    ) {
+        // Each quadrant sweeps from its entry edge to its exit edge,
+        // so the sampling direction differs per quadrant.
+        val descending =
+            quadrant == SquircleCorner.TOP_RIGHT || quadrant == SquircleCorner.BOTTOM_LEFT
+        for (i in if (descending) SQUIRCLE_STEPS downTo 1 else 1..SQUIRCLE_STEPS) {
+            val t = (i.toFloat() / SQUIRCLE_STEPS) * (kotlin.math.PI / 2).toFloat()
+            // Parametric superellipse: (cos t)^(2/3) keeps x^3 + y^3 = r^3.
+            val cosT = kotlin.math.cos(t.toDouble())
+            val sinT = kotlin.math.sin(t.toDouble())
+            val c = Math.pow(cosT, SQUIRCLE_POW.toDouble()).toFloat()
+            val s = Math.pow(sinT, SQUIRCLE_POW.toDouble()).toFloat()
+            val (px, py) = when (quadrant) {
+                SquircleCorner.TOP_RIGHT -> cx + r * c to cy - r * s
+                SquircleCorner.BOTTOM_RIGHT -> cx + r * c to cy + r * s
+                SquircleCorner.BOTTOM_LEFT -> cx - r * c to cy + r * s
+                else -> cx - r * c to cy - r * s
+            }
+            path.lineTo(px, py)
+        }
     }
 
     // A surface child (camera preview, video) cannot be drawn into a
@@ -399,19 +467,25 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     private fun drawPlate(canvas: Canvas) {
         val spec = plate
         val radius = effectiveCornerPx()
-        val rect = RectF(0f, 0f, width.toFloat(), height.toFloat())
+        // The same squircle the mask cuts, so a Strata widget's plate
+        // and its clipped content share one shape.
         plateFill.color = spec.fill
         plateFill.alpha = (Color.alpha(spec.fill) * spec.alpha).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(rect, radius, radius, plateFill)
+        canvas.drawPath(
+            squirclePath(0f, 0f, width.toFloat(), height.toFloat(), radius), plateFill
+        )
         if (spec.stroke != 0) {
             val stroke = (resources.displayMetrics.density * 1.0f).coerceAtLeast(1f)
             plateStroke.strokeWidth = stroke
             plateStroke.color = spec.stroke
             plateStroke.alpha = (Color.alpha(spec.stroke) * spec.alpha).toInt().coerceIn(0, 255)
             val inset = stroke / 2f
-            canvas.drawRoundRect(
-                RectF(inset, inset, width - inset, height - inset),
-                (radius - inset).coerceAtLeast(0f), (radius - inset).coerceAtLeast(0f), plateStroke
+            canvas.drawPath(
+                squirclePath(
+                    inset, inset, width - inset, height - inset,
+                    (radius - inset).coerceAtLeast(0f)
+                ),
+                plateStroke
             )
         }
     }

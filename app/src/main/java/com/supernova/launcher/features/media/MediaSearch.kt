@@ -26,10 +26,36 @@ object MediaSearch {
 
     fun looksMedia(text: String): Boolean {
         val t = text.lowercase()
-        return MEDIA_PHRASES.any { it in t } ||
+        return mediaQueryFromToolJson(text) != null ||
+            MEDIA_PHRASES.any { it in t } ||
             MathProbe.isMath(t) ||
             CURRENCY_VISIBLE.containsMatchIn(t)
     }
+
+    // A tool-call the chat model was told about but cannot actually make
+    // comes back as a raw JSON blob ("{\"query\": \"Frank Sinatra New
+    // York New York\"}") with nothing rendered. Recognize that shape
+    // (a {"query": ...} object, optionally wrapped in a code fence) and
+    // hand the query to the media system, so the ask still gets its
+    // player instead of showing as raw text.
+    fun mediaQueryFromToolJson(text: String): String? {
+        var t = text.trim()
+        if (t.startsWith("```")) {
+            t = Regex("^```[a-zA-Z]*").replace(t, "").trim()
+        }
+        if (t.endsWith("```")) t = t.removeSuffix("```").trim()
+        if (!t.startsWith("{")) return null
+        val match = TOOL_QUERY_PATTERN.find(t) ?: return null
+        val query = match.groupValues[1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+        return query.ifBlank { null }
+    }
+
+    // A raw tool-call blob's query: {"query": "..."} (or "Query").
+    private val TOOL_QUERY_PATTERN =
+        Regex("(?:\"query\"|\"Query\")\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
 
     private val MEDIA_PHRASES = listOf(
         "podcast", "audiobook", "audiobook ", "radio station", "live radio",
@@ -109,6 +135,12 @@ object MediaSearch {
         }
 
     private fun resolveNow(context: Context, text: String): MediaSearchResult? {
+        // A raw tool-call blob reaches here as the ask itself: its
+        // query is searched in Strata's own words ("play <query>") so
+        // the music/video routing below catches it.
+        mediaQueryFromToolJson(text)?.let { query ->
+            return resolveNow(context, "play $query song")
+        }
         val t = text.lowercase()
         // Order matters: the specific categories first, the broad ones last.
         qrResult(text, t)?.let { return it }

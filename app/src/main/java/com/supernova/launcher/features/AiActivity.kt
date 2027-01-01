@@ -142,6 +142,9 @@ class AiActivity : AppCompatActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaActiveUrl: String? = null
     private var apkDownloadHelper: ApkDownloadHelper? = null
+    // An Install tap sent to the install-permission screen first; on
+    // resume with the right held, that install carries on by itself.
+    private var pendingInstallCard: MediaCard? = null
     // The views of the audio card that is playing right now, so the position
     // poller has somewhere to write; null when nothing of this chat plays.
     private var activeAudioUi: AudioCardUi? = null
@@ -399,6 +402,18 @@ class AiActivity : AppCompatActivity() {
         resumed = true
         AiEngine.chatVisible = true
         AiEngine.activeChatId = chatId
+        // Back from granting the install right: if it is held now, the
+        // install the user tapped carries on by itself.
+        val pendingInstall = pendingInstallCard
+        if (pendingInstall != null) {
+            pendingInstallCard = null
+            val helper = apkDownloadHelper
+            if (helper != null && helper.canInstall()) {
+                installApkCard(pendingInstall)
+            } else if (helper != null) {
+                toast("Install permission still isn't on — tap Install to try again.")
+            }
+        }
         refreshHeader()
         refreshMessages()
         syncThinkingButton()
@@ -4873,9 +4888,25 @@ class AiActivity : AppCompatActivity() {
         content.addView(cardView)
     }
 
+    @Suppress("ReturnCount")
     private fun installApkCard(card: MediaCard) {
         val helper = apkDownloadHelper ?: return
         val name = mediaFileName(card, "apk")
+        // The install right, granted in place: the system screen opens
+        // and, when the user comes back with it granted (or already
+        // held — some phones report it late), the install continues by
+        // itself instead of leaving them to tap Install again.
+        if (!helper.canInstall()) {
+            pendingInstallCard = card
+            val intent = helper.installPermissionIntent()
+            if (intent == null) {
+                toast("Installing isn't supported this way on this phone.")
+                return
+            }
+            runCatching { startActivity(intent) }
+                .onFailure { toast("Couldn't open the install-permission screen.") }
+            return
+        }
         // A file an earlier tap already fetched: straight to the installer.
         helper.cachedApk(name)?.let { file ->
             helper.installFile(file)
@@ -4887,7 +4918,7 @@ class AiActivity : AppCompatActivity() {
                 helper.downloadAndInstall(card.streamOrDownloadUrl, name)
             }.getOrDefault(false)
             if (!started) {
-                toast("Allow installs from Strata first, then tap Install again.")
+                toast("The download couldn't start — tap Install to try again.")
             }
         }
     }
